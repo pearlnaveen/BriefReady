@@ -1,0 +1,52 @@
+[
+  {
+    "id": "EVAL-01",
+    "domain": "Portfolio Website",
+    "request_text": "Build a modern portfolio website for a freelance designer. Include an About page, a Projects gallery, and a contact form."
+  },
+  {
+    "id": "EVAL-02",
+    "domain": "E-commerce Platform",
+    "request_text": "Build a fast e-commerce website quickly with payment integration. Customers should be able to browse products and place orders. Admins should manage inventory."
+  },
+  {
+    "id": "EVAL-03",
+    "domain": "Student Management System",
+    "request_text": "Create a simple student management system where admins can enroll students, assign courses, and view academic records."
+  },
+  {
+    "id": "EVAL-04",
+    "domain": "Document Upload and Search",
+    "request_text": "Build a website where users can upload project documents and search their contents. The website should allow users to view matching documents."
+  },
+  {
+    "id": "EVAL-05",
+    "domain": "Attendance Management System",
+    "request_text": "Develop a secure attendance management system for college classes. Teachers should mark daily attendance and export monthly CSV reports."
+  },
+  {
+    "id": "EVAL-06",
+    "domain": "Booking Platform",
+    "request_text": "Build a seamless online booking platform for a dental clinic. Patients should select a doctor, choose an available time slot, and receive confirmation emails."
+  },
+  {
+    "id": "EVAL-07",
+    "domain": "Analytics Dashboard",
+    "request_text": "Create a user-friendly real-time analytics dashboard showing daily revenue, active users, and churn rate. Managers should filter metrics by date range."
+  },
+  {
+    "id": "EVAL-08",
+    "domain": "Mobile Application",
+    "request_text": "Build a lightweight mobile application for tracking daily workouts, logging meals, and setting weekly fitness goals."
+  },
+  {
+    "id": "EVAL-09",
+    "domain": "AI-Powered Application",
+    "request_text": "Create an intuitive AI-powered resume reviewer that accepts uploaded resumes and provides improvement suggestions with an overall readiness score."
+  },
+  {
+    "id": "EVAL-10",
+    "domain": "Project Management Platform",
+    "request_text": "Build a scalable project management platform with:\n- Task boards and assignments\n- Due dates and status tracking\n- Comment threads on each task"
+  }
+]

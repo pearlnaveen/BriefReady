@@ -3,7 +3,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from app.analyzer import analyze_with_ollama, build_analysis_response
+from app.analyzer import AnalyzerFailure, analyze_with_ollama, build_analysis_response
 from app.evidence import (
     extract_ambiguity_candidates,
     extract_evidence_spans,
@@ -142,69 +142,40 @@ def test_build_analysis_response_binds_ids_and_assembles_outputs():
     assert all(item.status == "ready" for item in result.deliverables_checklist)
     assert len(result.client_questions) == 2
     assert result.client_questions[0].priority == "high"
-    # Re-validate public response contract
     AnalysisResponse.model_validate(result.model_dump())
 
 
-def test_analyze_with_ollama_retries_then_drops_unsupported_claim():
-    bad_then_partial = [
-        {
-            "project_title": "Document Portal",
-            "objective": "Upload and search project documents.",
-            "requirements": [
-                {
-                    "evidence_id": "E1",
-                    "category": "Functional",
-                    "statement": "Users can upload project documents.",
-                    "status": "confirmed",
-                    "explanation": "Explicitly requested.",
-                    "client_question": None,
-                },
-                {
-                    "evidence_id": "E99",
-                    "category": "Integration",
-                    "statement": "Sync with Google Drive.",
-                    "status": "confirmed",
-                    "explanation": "Hallucinated claim.",
-                    "client_question": None,
-                },
-            ],
-            "ambiguity_flags": [],
-            "unresolved_decisions": [],
-            "assumptions": [],
-        },
-        {
-            "project_title": "Document Portal",
-            "objective": "Upload and search project documents.",
-            "requirements": [
-                {
-                    "evidence_id": "E1",
-                    "category": "Functional",
-                    "statement": "Users can upload project documents.",
-                    "status": "confirmed",
-                    "explanation": "Explicitly requested.",
-                    "client_question": None,
-                },
-                {
-                    "evidence_id": "E99",
-                    "category": "Integration",
-                    "statement": "Sync with Google Drive.",
-                    "status": "confirmed",
-                    "explanation": "Still unsupported.",
-                    "client_question": None,
-                },
-            ],
-            "ambiguity_flags": [],
-            "unresolved_decisions": [],
-            "assumptions": [],
-        },
-    ]
+def test_analyze_with_ollama_retries_and_fails_strictly_on_persistent_invalid_id():
+    invalid_payload = {
+        "project_title": "Document Portal",
+        "objective": "Upload and search project documents.",
+        "requirements": [
+            {
+                "evidence_id": "E1",
+                "category": "Functional",
+                "statement": "Users can upload project documents.",
+                "status": "confirmed",
+                "explanation": "Explicitly requested.",
+                "client_question": None,
+            },
+            {
+                "evidence_id": "E99",
+                "category": "Integration",
+                "statement": "Sync with Google Drive.",
+                "status": "confirmed",
+                "explanation": "Hallucinated claim.",
+                "client_question": None,
+            },
+        ],
+        "ambiguity_flags": [],
+        "unresolved_decisions": [],
+        "assumptions": [],
+    }
 
-    with patch("app.analyzer.call_ollama", side_effect=bad_then_partial) as mock_call:
-        result = analyze_with_ollama(SAMPLE_REQUEST)
+    with patch(
+        "app.analyzer.call_ollama", side_effect=[invalid_payload, invalid_payload]
+    ) as mock_call:
+        with pytest.raises(AnalyzerFailure, match="Evidence validation failed"):
+            analyze_with_ollama(SAMPLE_REQUEST)
 
     assert mock_call.call_count == 2
-    assert len(result.requirements) == 1
-    assert result.requirements[0].statement == "Users can upload project documents."
-    assert result.requirements[0].evidence_quote in SAMPLE_REQUEST
-    assert "1 unsupported claim" in result.analysis_note

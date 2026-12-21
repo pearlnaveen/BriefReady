@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -10,24 +11,28 @@ from .evidence import (
     EvidenceSpan,
     extract_ambiguity_candidates,
     extract_evidence_spans,
-    find_exact_quote,
+    verify_evidence_span,
 )
 from .prompts import SYSTEM_INSTRUCTIONS, build_classification_prompt
 from .schemas import (
+    ALLOWED_CATEGORIES,
     AmbiguityFlag,
     AnalysisResponse,
     BriefDraft,
     ChecklistItem,
     ClientQuestion,
     LLMClassificationOutput,
+    Priority,
     Requirement,
     UnresolvedDecision,
+    build_ollama_response_schema,
 )
 
 
 logger = logging.getLogger("briefready.analyzer")
 
-_PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+_PRIORITY_ORDER: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+_CATEGORY_MAP: dict[str, str] = {cat.lower(): cat for cat in ALLOWED_CATEGORIES}
 _DEFAULT_ANALYSIS_NOTE = (
     "AI-generated draft. Review and confirm all details with the client."
 )
@@ -123,20 +128,29 @@ def _resolve_evidence_quote(
     evidence_map: dict[str, EvidenceSpan],
     source: str,
 ) -> str | None:
-    """Resolve an LLM-supplied evidence_id to an exact verbatim source substring."""
-    if not raw_id or not isinstance(raw_id, str):
+    """Resolve ONLY registered Python-generated evidence IDs with verified offsets."""
+    if not isinstance(raw_id, str) or not raw_id.strip():
         return None
 
-    cleaned = raw_id.strip()
+    span = evidence_map.get(raw_id.strip().upper())
+    if span is None:
+        return None
+
+    if not verify_evidence_span(source, span):
+        return None
+
+    return span.text
+
+
+def _normalize_category(raw_category: str) -> str:
+    cleaned = raw_category.strip()
     if not cleaned:
-        return None
+        return "Functional"
+    return _CATEGORY_MAP.get(cleaned.lower(), cleaned)
 
-    span = evidence_map.get(cleaned.upper())
-    if span is not None:
-        return span.text
 
-    # Fallback only if the model pasted a literal substring of source into evidence_id.
-    return find_exact_quote(cleaned, source)
+def _normalize_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip()).lower()
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -146,12 +160,222 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
         cleaned = item.strip()
         if not cleaned:
             continue
-        key = cleaned.lower()
+        key = _normalize_key(cleaned)
         if key in seen:
             continue
         seen.add(key)
         result.append(cleaned)
     return result
+
+
+def build_brief(
+    llm_output: LLMClassificationOutput,
+    requirements: list[Requirement],
+    unresolved_decisions: list[UnresolvedDecision],
+) -> BriefDraft:
+    """Construct the structured BriefDraft strictly from validated items."""
+    confirmed_scope = _dedupe_preserve_order(
+        [r.statement for r in requirements if r.status == "confirmed"]
+    )
+    unresolved_fields = _dedupe_preserve_order(
+        [r.statement for r in requirements if r.status in ("unclear", "missing")]
+        + [d.decision for d in unresolved_decisions]
+    )
+
+    project_title = llm_output.project_title.strip() or "Project Request Brief"
+    objective = llm_output.objective.strip() or (
+        confirmed_scope[0]
+        if confirmed_scope
+        else "Clarify the requested project scope before implementation."
+    )
+    scope_summary = (
+        " ".join(confirmed_scope)
+        if confirmed_scope
+        else "No confirmed scope items were identified yet. Clarify open questions before building."
+    )
+
+    return BriefDraft(
+        project_title=project_title,
+        objective=objective,
+        scope_summary=scope_summary,
+        confirmed_scope=confirmed_scope,
+        unresolved_fields=unresolved_fields,
+        assumptions=_dedupe_preserve_order(llm_output.assumptions),
+    )
+
+
+def build_deliverables_checklist(
+    requirements: list[Requirement],
+) -> list[ChecklistItem]:
+    """
+    Build a traceable deliverables checklist from confirmed and unclear requirements.
+    Missing decisions are intentionally excluded so they are never shown as deliverables.
+    """
+    checklist: list[ChecklistItem] = []
+    seen_items: set[str] = set()
+
+    for req in requirements:
+        if req.status == "missing":
+            continue
+        key = _normalize_key(req.statement)
+        if key in seen_items:
+            continue
+        seen_items.add(key)
+        checklist.append(
+            ChecklistItem(
+                id=f"CHK-{len(checklist) + 1:03d}",
+                item=req.statement,
+                detail=req.explanation,
+                status="ready" if req.status == "confirmed" else "to_confirm",
+                source_requirement_id=req.id,
+            )
+        )
+
+    return checklist
+
+
+def build_client_questions(
+    requirements: list[Requirement],
+    ambiguity_flags: list[AmbiguityFlag],
+    unresolved_decisions: list[UnresolvedDecision],
+) -> list[ClientQuestion]:
+    """
+    Consolidate, deduplicate, and prioritize client clarification questions
+    from unresolved decisions, unclear/missing requirements, and ambiguity flags.
+    """
+    candidates: list[tuple[Priority, str, str]] = []
+
+    for dec in unresolved_decisions:
+        candidates.append((dec.priority, dec.suggested_question, dec.why_it_matters))
+
+    for req in requirements:
+        if req.status in ("unclear", "missing") and req.client_question:
+            priority: Priority = "high" if req.status == "missing" else "medium"
+            candidates.append((priority, req.client_question, req.explanation))
+
+    for flag in ambiguity_flags:
+        if flag.clarification_needed.strip():
+            candidates.append(("medium", flag.clarification_needed, flag.why_unclear))
+
+    candidates.sort(key=lambda item: _PRIORITY_ORDER.get(item[0], 1))
+
+    questions: list[ClientQuestion] = []
+    seen_questions: set[str] = set()
+
+    for priority, question_text, reason in candidates:
+        cleaned_q = question_text.strip()
+        if not cleaned_q:
+            continue
+        key = _normalize_key(cleaned_q)
+        if key in seen_questions:
+            continue
+        seen_questions.add(key)
+        questions.append(
+            ClientQuestion(
+                id=f"Q-{len(questions) + 1:03d}",
+                question=cleaned_q,
+                reason=reason.strip() or "Clarifies an unresolved detail in the request.",
+                priority=priority,
+            )
+        )
+
+    return questions
+
+
+def validate_analysis_response(
+    response: AnalysisResponse,
+    source: str,
+    evidence_map: dict[str, EvidenceSpan],
+) -> list[str]:
+    """
+    Final independent validation gate across quotes, offsets, IDs, scope purity,
+    and checklist-to-requirement traceability.
+    """
+    issues: list[str] = []
+
+    if response.original_request != source:
+        issues.append("original_request does not match the input request exactly.")
+
+    issues.extend(quote_problems(response.model_dump(), source))
+
+    verified_span_texts = {
+        span.text
+        for span in evidence_map.values()
+        if verify_evidence_span(source, span)
+    }
+
+    req_by_id: dict[str, Requirement] = {}
+    for req in response.requirements:
+        if req.id in req_by_id:
+            issues.append(f"Duplicate requirement ID: {req.id}.")
+        req_by_id[req.id] = req
+
+        if req.status in ("confirmed", "unclear"):
+            if req.evidence_quote not in verified_span_texts:
+                issues.append(
+                    f"Requirement {req.id} quote is not backed by a verified evidence span."
+                )
+
+    for flag in response.ambiguity_flags:
+        if flag.evidence_quote not in verified_span_texts:
+            issues.append(
+                f"Ambiguity flag '{flag.term}' quote is not backed by a verified evidence span."
+            )
+
+    confirmed_statements = {
+        _normalize_key(r.statement)
+        for r in response.requirements
+        if r.status == "confirmed"
+    }
+    for scope_item in response.brief.confirmed_scope:
+        if _normalize_key(scope_item) not in confirmed_statements:
+            issues.append(
+                f"Brief confirmed_scope contains unconfirmed item: '{scope_item}'."
+            )
+
+    seen_checklist_ids: set[str] = set()
+    for item in response.deliverables_checklist:
+        if item.id in seen_checklist_ids:
+            issues.append(f"Duplicate checklist ID: {item.id}.")
+        seen_checklist_ids.add(item.id)
+
+        if item.source_requirement_id is None:
+            issues.append(f"Checklist item {item.id} is missing source_requirement_id.")
+            continue
+
+        source_req = req_by_id.get(item.source_requirement_id)
+        if source_req is None:
+            issues.append(
+                f"Checklist item {item.id} references unknown requirement "
+                f"{item.source_requirement_id}."
+            )
+            continue
+
+        if source_req.status == "missing":
+            issues.append(
+                f"Checklist item {item.id} must not reference missing requirement "
+                f"{source_req.id}."
+            )
+        elif source_req.status == "confirmed" and item.status != "ready":
+            issues.append(
+                f"Checklist item {item.id} for confirmed requirement {source_req.id} "
+                "must have status 'ready'."
+            )
+        elif source_req.status == "unclear" and item.status != "to_confirm":
+            issues.append(
+                f"Checklist item {item.id} for unclear requirement {source_req.id} "
+                "must have status 'to_confirm'."
+            )
+
+    seen_question_ids: set[str] = set()
+    for question in response.client_questions:
+        if question.id in seen_question_ids:
+            issues.append(f"Duplicate question ID: {question.id}.")
+        seen_question_ids.add(question.id)
+        if not question.question.strip():
+            issues.append(f"Client question {question.id} cannot be empty.")
+
+    return issues
 
 
 def build_analysis_response(
@@ -161,11 +385,10 @@ def build_analysis_response(
     ambiguity_candidates: list[EvidenceSpan],
 ) -> tuple[AnalysisResponse | None, list[str], int]:
     """
-    Bind Python-extracted exact evidence quotes onto Qwen's classifications,
-    verify all rules, reject unsupported claims, and deterministically assemble
-    the brief, checklist, and prioritized client questions.
+    Strictly bind Python-extracted exact evidence quotes onto Qwen's classifications,
+    verify all rules, and assemble brief, checklist, and prioritized client questions.
 
-    Returns: (validated_response_or_none, retry_issues, rejected_claim_count)
+    Returns: (validated_response_or_none, validation_issues, rejected_claim_count)
     """
     evidence_map = _build_evidence_map(evidence_spans, ambiguity_candidates)
     issues: list[str] = []
@@ -181,7 +404,7 @@ def build_analysis_response(
             rejected_count += 1
             continue
 
-        category = raw_req.category.strip() or "Functional"
+        category = _normalize_category(raw_req.category)
         explanation = raw_req.explanation.strip() or (
             "Explicitly requested."
             if raw_req.status == "confirmed"
@@ -194,10 +417,13 @@ def build_analysis_response(
         )
 
         if raw_req.status == "missing":
-            if raw_req.evidence_id and raw_req.evidence_id.strip():
+            if raw_req.evidence_id is not None:
                 issues.append(
-                    f"Missing requirement '{statement}' must have evidence_id set to null."
+                    f"Missing requirement '{statement}' must have evidence_id set to null "
+                    f"(received {raw_req.evidence_id!r})."
                 )
+                rejected_count += 1
+                continue
             evidence_quote = None
         else:
             evidence_quote = _resolve_evidence_quote(
@@ -206,12 +432,12 @@ def build_analysis_response(
             if not evidence_quote:
                 issues.append(
                     f"Requirement '{statement}' ({raw_req.status}) must use a valid "
-                    f"evidence_id (received {raw_req.evidence_id!r})."
+                    f"registered evidence_id (received {raw_req.evidence_id!r})."
                 )
                 rejected_count += 1
                 continue
 
-        dedupe_key = (statement.lower(), evidence_quote)
+        dedupe_key = (_normalize_key(statement), evidence_quote)
         if dedupe_key in seen_req_keys:
             continue
         seen_req_keys.add(dedupe_key)
@@ -234,20 +460,22 @@ def build_analysis_response(
     for raw_flag in llm_output.ambiguity_flags:
         term = raw_flag.term.strip()
         if not term:
+            issues.append("Ambiguity flag term cannot be empty.")
+            rejected_count += 1
             continue
 
         evidence_quote = _resolve_evidence_quote(
             raw_flag.evidence_id, evidence_map, source
-        ) or find_exact_quote(term, source)
-
+        )
         if not evidence_quote:
             issues.append(
-                f"Ambiguity flag '{term}' must reference a valid evidence_id or exact source term."
+                f"Ambiguity flag '{term}' must reference a valid registered evidence_id "
+                f"(received {raw_flag.evidence_id!r})."
             )
             rejected_count += 1
             continue
 
-        flag_key = term.lower()
+        flag_key = _normalize_key(term)
         if flag_key in seen_flags:
             continue
         seen_flags.add(flag_key)
@@ -267,14 +495,21 @@ def build_analysis_response(
         issues.append("No evidence-verified requirements were returned.")
         return None, issues, rejected_count
 
+    if issues:
+        # Strict validation: do not construct or return a partially validated response.
+        return None, issues, rejected_count
+
     unresolved_decisions: list[UnresolvedDecision] = []
     seen_decisions: set[str] = set()
 
     for raw_dec in llm_output.unresolved_decisions:
         decision = raw_dec.decision.strip()
-        if not decision or decision.lower() in seen_decisions:
+        if not decision:
             continue
-        seen_decisions.add(decision.lower())
+        dec_key = _normalize_key(decision)
+        if dec_key in seen_decisions:
+            continue
+        seen_decisions.add(dec_key)
         unresolved_decisions.append(
             UnresolvedDecision(
                 decision=decision,
@@ -286,82 +521,11 @@ def build_analysis_response(
             )
         )
 
-    confirmed_scope = _dedupe_preserve_order(
-        [r.statement for r in requirements if r.status == "confirmed"]
+    brief = build_brief(llm_output, requirements, unresolved_decisions)
+    checklist = build_deliverables_checklist(requirements)
+    client_questions = build_client_questions(
+        requirements, ambiguity_flags, unresolved_decisions
     )
-    unresolved_fields = _dedupe_preserve_order(
-        [r.statement for r in requirements if r.status in ("unclear", "missing")]
-        + [d.decision for d in unresolved_decisions]
-    )
-
-    project_title = llm_output.project_title.strip() or "Project Request Brief"
-    objective = llm_output.objective.strip() or (
-        confirmed_scope[0]
-        if confirmed_scope
-        else "Clarify the requested project scope before implementation."
-    )
-    scope_summary = (
-        " ".join(confirmed_scope)
-        if confirmed_scope
-        else "No confirmed scope items were identified yet. Clarify open questions before building."
-    )
-
-    brief = BriefDraft(
-        project_title=project_title,
-        objective=objective,
-        scope_summary=scope_summary,
-        confirmed_scope=confirmed_scope,
-        unresolved_fields=unresolved_fields,
-        assumptions=_dedupe_preserve_order(llm_output.assumptions),
-    )
-
-    checklist: list[ChecklistItem] = []
-    for req in requirements:
-        if req.status == "missing":
-            continue
-        checklist.append(
-            ChecklistItem(
-                id=f"CHK-{len(checklist) + 1:03d}",
-                item=req.statement,
-                detail=req.explanation,
-                status="ready" if req.status == "confirmed" else "to_confirm",
-                source_requirement_id=req.id,
-            )
-        )
-
-    raw_questions: list[tuple[str, str, str]] = []
-    for dec in unresolved_decisions:
-        raw_questions.append((dec.priority, dec.suggested_question, dec.why_it_matters))
-    for req in requirements:
-        if req.status in ("unclear", "missing") and req.client_question:
-            priority = "high" if req.status == "missing" else "medium"
-            raw_questions.append((priority, req.client_question, req.explanation))
-
-    raw_questions.sort(key=lambda item: _PRIORITY_ORDER.get(item[0], 1))
-
-    client_questions: list[ClientQuestion] = []
-    seen_questions: set[str] = set()
-    for priority, question_text, reason in raw_questions:
-        cleaned_q = question_text.strip()
-        if not cleaned_q or cleaned_q.lower() in seen_questions:
-            continue
-        seen_questions.add(cleaned_q.lower())
-        client_questions.append(
-            ClientQuestion(
-                id=f"Q-{len(client_questions) + 1:03d}",
-                question=cleaned_q,
-                reason=reason,
-                priority=priority,  # type: ignore[arg-type]
-            )
-        )
-
-    note = _DEFAULT_ANALYSIS_NOTE
-    if rejected_count > 0:
-        plural = "s" if rejected_count != 1 else ""
-        note = (
-            f"{_DEFAULT_ANALYSIS_NOTE} "
-            f"({rejected_count} unsupported claim{plural} without valid source evidence were removed.)"
-        )
 
     response = AnalysisResponse.model_validate(
         {
@@ -372,11 +536,59 @@ def build_analysis_response(
             "brief": brief.model_dump(),
             "deliverables_checklist": [c.model_dump() for c in checklist],
             "client_questions": [q.model_dump() for q in client_questions],
-            "analysis_note": note,
+            "analysis_note": _DEFAULT_ANALYSIS_NOTE,
         }
     )
 
-    return response, issues, rejected_count
+    final_issues = validate_analysis_response(response, source, evidence_map)
+    if final_issues:
+        return None, final_issues, rejected_count
+
+    return response, [], rejected_count
+
+
+def _summarize_raw_evidence_ids(raw_data: dict[str, Any]) -> dict[str, Any]:
+    """Summarize evidence_id presence and values from raw Ollama JSON for DEBUG diagnostics."""
+    reqs = raw_data.get("requirements")
+    flags = raw_data.get("ambiguity_flags")
+
+    req_summary: list[dict[str, Any]] = []
+    if isinstance(reqs, list):
+        for idx, item in enumerate(reqs, start=1):
+            if isinstance(item, dict):
+                req_summary.append(
+                    {
+                        "index": idx,
+                        "keys": list(item.keys()),
+                        "status": item.get("status"),
+                        "has_evidence_id_key": "evidence_id" in item,
+                        "evidence_id": item.get("evidence_id"),
+                    }
+                )
+            else:
+                req_summary.append({"index": idx, "invalid_type": type(item).__name__})
+
+    flag_summary: list[dict[str, Any]] = []
+    if isinstance(flags, list):
+        for idx, item in enumerate(flags, start=1):
+            if isinstance(item, dict):
+                flag_summary.append(
+                    {
+                        "index": idx,
+                        "keys": list(item.keys()),
+                        "term": item.get("term"),
+                        "has_evidence_id_key": "evidence_id" in item,
+                        "evidence_id": item.get("evidence_id"),
+                    }
+                )
+            else:
+                flag_summary.append({"index": idx, "invalid_type": type(item).__name__})
+
+    return {
+        "top_level_keys": list(raw_data.keys()),
+        "requirements": req_summary,
+        "ambiguity_flags": flag_summary,
+    }
 
 
 def call_ollama(
@@ -386,15 +598,33 @@ def call_ollama(
     feedback: str | None = None,
 ) -> dict[str, Any]:
     """
-    Send a compact, ID-grounded classification request to the local Ollama API.
+    Send a compact, ID-grounded classification request to the local Ollama API
+    using a per-request constrained JSON schema with required evidence_id enums.
     """
     url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
+    evidence_ids = [span.id for span in evidence_spans]
+    ambiguity_ids = [span.id for span in ambiguity_candidates]
+    schema = build_ollama_response_schema(evidence_ids, ambiguity_ids)
+    user_prompt = build_classification_prompt(
+        source, evidence_spans, ambiguity_candidates, feedback
+    )
+
+    logger.debug(
+        "Evidence spans extracted: %s",
+        [(span.id, span.start, span.end, span.text) for span in evidence_spans],
+    )
+    logger.debug(
+        "Ambiguity candidates extracted: %s",
+        [(span.id, span.start, span.end, span.text) for span in ambiguity_candidates],
+    )
+    logger.debug("Classification prompt:\n%s", user_prompt)
+    logger.debug("Ollama JSON schema:\n%s", json.dumps(schema, indent=2))
 
     payload = {
         "model": settings.ollama_model,
         "stream": False,
         "think": False,
-        "format": LLMClassificationOutput.model_json_schema(),
+        "format": schema,
         "options": {
             "temperature": 0,
         },
@@ -405,9 +635,7 @@ def call_ollama(
             },
             {
                 "role": "user",
-                "content": build_classification_prompt(
-                    source, evidence_spans, ambiguity_candidates, feedback
-                ),
+                "content": user_prompt,
             },
         ],
     }
@@ -433,7 +661,7 @@ def call_ollama(
     except httpx.RequestError as exc:
         raise AnalyzerFailure(
             "Cannot connect to Ollama. "
-            "Ensure Ollama is running at the configured URL."
+            "Ensure Ollama is running at the configured service."
         ) from exc
 
     except ValueError as exc:
@@ -445,7 +673,7 @@ def call_ollama(
     if not isinstance(content, str) or not content.strip():
         raise AnalyzerFailure("Ollama returned an empty model response.")
 
-    logger.debug("Raw Ollama output: %s", content[:2000])
+    logger.debug("Raw Ollama output:\n%s", content[:4000])
 
     try:
         data = json.loads(content)
@@ -456,15 +684,22 @@ def call_ollama(
     if not isinstance(data, dict):
         raise AnalyzerFailure("Ollama response must be a JSON object.")
 
+    logger.debug(
+        "Raw evidence_id summary: %s",
+        json.dumps(_summarize_raw_evidence_ids(data), indent=2),
+    )
+
     return data
 
 
 def analyze_with_ollama(source: str) -> AnalysisResponse:
     """
     Hybrid evidence-grounded analysis pipeline:
-    1. Python extracts exact verbatim source phrases with IDs and offsets.
-    2. Qwen3 classifies those phrase IDs, flags ambiguity, and spots missing decisions.
-    3. Python binds exact quotes back from IDs, rejects unsupported claims, and validates schema.
+    1. Validate request text and length.
+    2. Python extracts exact verbatim evidence spans and ambiguity candidates.
+    3. Qwen3 classifies registered evidence IDs, flags ambiguity, and spots missing decisions.
+    4. Python validates schema, strictly resolves IDs, builds brief/checklist/questions,
+       and runs final independent integrity validation.
     """
     if settings.llm_provider.lower() != "ollama":
         raise AnalyzerNotConfigured(
@@ -490,59 +725,56 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
 
     for attempt in range(1, max_attempts + 1):
         logger.info(
-            "Starting hybrid analysis attempt %s/%s using model %s (%s evidence spans)",
+            "Starting hybrid analysis attempt %s/%s using model %s (%s evidence spans, %s ambiguity candidates)",
             attempt,
             max_attempts,
             settings.ollama_model,
             len(evidence_spans),
+            len(ambiguity_candidates),
         )
 
         try:
             raw_data = call_ollama(
                 source, evidence_spans, ambiguity_candidates, feedback
             )
+            logger.debug(
+                "Attempt %s raw evidence IDs: %s",
+                attempt,
+                _summarize_raw_evidence_ids(raw_data),
+            )
             llm_output = LLMClassificationOutput.model_validate(raw_data)
+            logger.debug(
+                "Attempt %s parsed requirement evidence IDs: %s",
+                attempt,
+                [(r.status, r.evidence_id) for r in llm_output.requirements],
+            )
 
-            validated, issues, rejected_count = build_analysis_response(
+            validated, issues, _rejected_count = build_analysis_response(
                 llm_output, source, evidence_spans, ambiguity_candidates
             )
 
-            if issues and attempt < max_attempts:
+            if issues or validated is None:
                 logger.warning(
-                    "Evidence binding issues on attempt %s: %s",
+                    "Evidence validation failed on attempt %s: %s",
                     attempt,
                     issues,
                 )
-                feedback = (
-                    "\n".join(f"- {issue}" for issue in issues)
-                    + f"\n\nUse ONLY these valid evidence IDs: {valid_ids}\n"
-                    "Set evidence_id to null when status is 'missing'."
-                )
-                continue
+                if attempt < max_attempts:
+                    feedback = (
+                        "\n".join(f"- {issue}" for issue in issues)
+                        + f"\n\nUse ONLY these valid evidence IDs: {valid_ids}\n"
+                        "Set evidence_id to null when status is 'missing'."
+                    )
+                    continue
 
-            if validated is None:
                 raise AnalyzerFailure(
-                    "Evidence validation failed: " + " | ".join(issues)
+                    "Evidence validation failed after all retry attempts: "
+                    + " | ".join(issues)
                 )
 
-            # Final independent exact-quote check across the assembled public response.
-            final_issues = quote_problems(validated.model_dump(), source)
-            if final_issues:
-                raise AnalyzerFailure(
-                    "Final evidence check failed: " + " | ".join(final_issues)
-                )
-
-            if rejected_count:
-                logger.warning(
-                    "Completed analysis on attempt %s with %s unsupported claim(s) rejected.",
-                    attempt,
-                    rejected_count,
-                )
-            else:
-                logger.info(
-                    "Hybrid analysis completed cleanly on attempt %s.", attempt
-                )
-
+            logger.info(
+                "Hybrid analysis completed cleanly on attempt %s.", attempt
+            )
             return validated
 
         except ValidationError as exc:

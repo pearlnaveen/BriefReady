@@ -10,14 +10,16 @@ class EvidenceSpan:
     end: int
 
 
-_SENTENCE_BREAK = re.compile(r"(?:[.!?]+(?:\s+|$)|\r?\n+)")
-_BULLET_PREFIX = re.compile(r"^\s*(?:[-*•]+|\d+[.)])\s+")
+_LINE_BREAK = re.compile(r"[^\r\n]+")
+_SENTENCE_BREAK = re.compile(r"[.!?]+(?:\s+|$)")
+_BULLET_PREFIX = re.compile(r"^\s*(?:[-*•–—]+|\d+[.)])\s+")
+_SECTION_HEADER = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 &/'-]{1,40}):\s*$")
 _CLAUSE_SPLIT = re.compile(
     r"(?:\s*;\s*|,\s+(?:and|but|or|while|where|plus|as well as)\s+|\s+(?:and|but)\s+)",
     re.IGNORECASE,
 )
 
-# Common subjective / underspecified terms worth surfacing for clarification.
+# Common subjective / underspecified terms worth surfacing for contextual LLM review.
 _AMBIGUOUS_TERMS = (
     "as soon as possible",
     "asap",
@@ -62,7 +64,7 @@ _AMBIGUITY_PATTERN = re.compile(
 
 
 def _trim_span(source: str, start: int, end: int) -> tuple[int, int]:
-    """Trim leading/trailing whitespace and bullet markers without losing exact offsets."""
+    """Trim leading/trailing whitespace and bullet/number prefixes preserving offsets."""
     while start < end and source[start].isspace():
         start += 1
     while end > start and source[end - 1].isspace():
@@ -78,7 +80,7 @@ def _trim_span(source: str, start: int, end: int) -> tuple[int, int]:
 
 
 def _split_clauses(source: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Split a long sentence into smaller actionable clauses when both sides have substance."""
+    """Split a long compound sentence into actionable clauses when both sides have substance."""
     segment = source[start:end]
     if len(segment.split()) < 10:
         return [(start, end)]
@@ -111,40 +113,70 @@ def _strip_trailing_sentence_punct(source: str, start: int, end: int) -> tuple[i
     return _trim_span(source, start, end)
 
 
+def _normalize_for_dedupe(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip()).lower()
+
+
+def verify_evidence_span(source: str, span: EvidenceSpan) -> bool:
+    """Verify exact source text and character offsets for an EvidenceSpan."""
+    if not isinstance(span.start, int) or not isinstance(span.end, int):
+        return False
+    if span.start < 0 or span.end > len(source) or span.start >= span.end:
+        return False
+    return source[span.start : span.end] == span.text
+
+
 def extract_evidence_spans(source: str) -> list[EvidenceSpan]:
     """
     Extract exact verbatim requirement-candidate phrases with character offsets.
 
     Every returned span satisfies: source[span.start:span.end] == span.text.
+    Identical repeated text in the same section context is deduplicated, while
+    identical instructions appearing under different section headers are preserved.
     """
     if not source or not source.strip():
         return []
 
-    raw_sentences: list[tuple[int, int]] = []
-    cursor = 0
+    raw_sentences: list[tuple[int, int, str]] = []
+    current_context = ""
 
-    for match in _SENTENCE_BREAK.finditer(source):
-        s_start, s_end = _trim_span(source, cursor, match.start())
-        if s_end > s_start:
-            raw_sentences.append((s_start, s_end))
-        cursor = match.end()
+    for line_match in _LINE_BREAK.finditer(source):
+        l_start, l_end = _trim_span(source, line_match.start(), line_match.end())
+        if l_end <= l_start:
+            continue
 
-    tail_start, tail_end = _trim_span(source, cursor, len(source))
-    if tail_end > tail_start:
-        raw_sentences.append((tail_start, tail_end))
+        raw_line = source[l_start:l_end]
+        header_match = _SECTION_HEADER.match(raw_line)
+        if header_match:
+            current_context = header_match.group(1).strip().lower()
+            continue
+
+        cursor = l_start
+        for sent_match in _SENTENCE_BREAK.finditer(source, l_start, l_end):
+            s_start, s_end = _trim_span(source, cursor, sent_match.start())
+            if s_end > s_start:
+                raw_sentences.append((s_start, s_end, current_context))
+            cursor = sent_match.end()
+
+        tail_start, tail_end = _trim_span(source, cursor, l_end)
+        if tail_end > tail_start:
+            raw_sentences.append((tail_start, tail_end, current_context))
 
     spans: list[EvidenceSpan] = []
-    seen_texts: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
 
-    for s_start, s_end in raw_sentences:
+    for s_start, s_end, ctx in raw_sentences:
         for c_start, c_end in _split_clauses(source, s_start, s_end):
             c_start, c_end = _strip_trailing_sentence_punct(source, c_start, c_end)
             if c_end <= c_start:
                 continue
             text = source[c_start:c_end]
-            if len(text) < 4 or text in seen_texts:
+            if len(text) < 4:
                 continue
-            seen_texts.add(text)
+            dedupe_key = (ctx, _normalize_for_dedupe(text))
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
             spans.append(
                 EvidenceSpan(
                     id=f"E{len(spans) + 1}",
@@ -174,6 +206,7 @@ def extract_ambiguity_candidates(source: str) -> list[EvidenceSpan]:
     Deterministically detect subjective or vague words/phrases in source text.
 
     Every returned span satisfies: source[span.start:span.end] == span.text.
+    Deduplicated case-insensitively to avoid duplicate flags for the same term.
     """
     if not source:
         return []
