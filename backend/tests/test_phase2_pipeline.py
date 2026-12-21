@@ -552,3 +552,4 @@ def test_call_ollama_disables_thinking_mode():
     sent_payload = mock_post.call_args.kwargs["json"]
     assert sent_payload["think"] is False
     assert sent_payload["options"]["temperature"] == 0
+    assert sent_payload["options"]["num_ctx"] == settings.ollama_num_ctx

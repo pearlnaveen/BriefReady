@@ -168,6 +168,40 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
     return result
 
 
+# High-precision guards against generic small-model hallucinations for capabilities
+# never mentioned or implied by the client request.
+_CAPABILITY_RELEVANCE_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(
+            r"\b(?:file\s+(?:upload|size|format|type|limit)s?|upload\s+(?:size|limit|format|type)s?|max(?:imum)?\s+(?:upload|file)\s+size)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:upload\w*|file\w*|document\w*|resume\w*|pdf\w*|attach\w*|import\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(
+            r"\b(?:payment\s+(?:gateway|provider|method|processor|integration)|checkout\s+(?:flow|provider)|billing\s+(?:cycle|provider)|subscription\s+tier)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:pay\w*|payment\w*|checkout|order\w*|purchase\w*|cart|store\w*|shop\w*|e-?commerce|billing|subscription\w*|invoice\w*|stripe|razorpay|pric\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _is_irrelevant_for_request(text: str, source: str) -> bool:
+    """Return True when text references a capability-specific decision absent from source."""
+    for decision_pattern, required_source_pattern in _CAPABILITY_RELEVANCE_RULES:
+        if decision_pattern.search(text) and not required_source_pattern.search(source):
+            return True
+    return False
+
+
 def build_brief(
     llm_output: LLMClassificationOutput,
     requirements: list[Requirement],
@@ -424,6 +458,14 @@ def build_analysis_response(
                 )
                 rejected_count += 1
                 continue
+            if _is_irrelevant_for_request(
+                f"{statement} {client_question or ''}", source
+            ):
+                logger.info(
+                    "Filtered irrelevant missing requirement for request: %s",
+                    statement,
+                )
+                continue
             evidence_quote = None
         else:
             evidence_quote = _resolve_evidence_quote(
@@ -505,6 +547,14 @@ def build_analysis_response(
     for raw_dec in llm_output.unresolved_decisions:
         decision = raw_dec.decision.strip()
         if not decision:
+            continue
+        if _is_irrelevant_for_request(
+            f"{decision} {raw_dec.suggested_question}", source
+        ):
+            logger.info(
+                "Filtered irrelevant unresolved decision for request: %s",
+                decision,
+            )
             continue
         dec_key = _normalize_key(decision)
         if dec_key in seen_decisions:
@@ -627,6 +677,7 @@ def call_ollama(
         "format": schema,
         "options": {
             "temperature": 0,
+            "num_ctx": settings.ollama_num_ctx,
         },
         "messages": [
             {

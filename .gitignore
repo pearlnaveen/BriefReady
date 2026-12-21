@@ -1,11 +1,59 @@
+# Environment variables & secrets (keep .env.example tracked)
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.secret
+
+# Python environments
 .venv/
 venv/
+env/
+ENV/
+
+# Python caches & build artifacts
 __pycache__/
 *.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+pip-wheel-metadata/
+
+# Test & linter caches
 .pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Vite frontend
 node_modules/
 dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Generated exports & local logs
+*.log
+*.pdf
+tmp/
+temp/
+
+# Local model caches (if ever saved inside repo)
+models/
+.ollama/
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
 .DS_Store
+Thumbs.db
+Desktop.ini

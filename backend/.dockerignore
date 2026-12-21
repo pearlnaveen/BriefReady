@@ -1,0 +1,25 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Tests, evaluations & docs not needed in runtime image
+tests/
+evals/
+*.log
+.DS_Store
+Thumbs.db
+.git/
+.gitignore
+pytest.ini
+README.md

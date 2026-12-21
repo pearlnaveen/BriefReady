@@ -219,6 +219,26 @@ class LLMClassificationOutput(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
 
 
+# ---------------------------------------------------------------------------
+# PDF export payload (accepts edited brief/checklist/questions + original evidence)
+# ---------------------------------------------------------------------------
+
+
+class ExportPdfRequest(BaseModel):
+    original_request: str = Field(min_length=1, max_length=12000)
+    brief: BriefDraft
+    requirements: list[Requirement] = Field(default_factory=list)
+    ambiguity_flags: list[AmbiguityFlag] = Field(default_factory=list)
+    unresolved_decisions: list[UnresolvedDecision] = Field(default_factory=list)
+    deliverables_checklist: list[ChecklistItem] = Field(default_factory=list)
+    completed_checklist_ids: list[str] = Field(default_factory=list)
+    client_questions: list[ClientQuestion] = Field(default_factory=list)
+    analysis_note: str = (
+        "AI-generated draft. Review and confirm all details with the client."
+    )
+    edited: bool = False
+
+
 def build_ollama_response_schema(
     evidence_ids: list[str],
     ambiguity_ids: list[str],

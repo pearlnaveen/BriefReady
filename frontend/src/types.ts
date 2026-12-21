@@ -7,3 +7,15 @@ export interface BriefDraft { project_title:string; objective:string; scope_summ
 export interface ChecklistItem { id:string; item:string; detail:string; status:"ready"|"to_confirm"; source_requirement_id?:string|null }
 export interface ClientQuestion { id:string; question:string; reason:string; priority:Priority }
 export interface AnalysisResponse { original_request:string; requirements:Requirement[]; ambiguity_flags:AmbiguityFlag[]; unresolved_decisions:UnresolvedDecision[]; brief:BriefDraft; deliverables_checklist:ChecklistItem[]; client_questions:ClientQuestion[]; analysis_note:string }
+export interface ExportPdfRequest {
+  original_request: string;
+  brief: BriefDraft;
+  requirements: Requirement[];
+  ambiguity_flags: AmbiguityFlag[];
+  unresolved_decisions: UnresolvedDecision[];
+  deliverables_checklist: ChecklistItem[];
+  completed_checklist_ids: string[];
+  client_questions: ClientQuestion[];
+  analysis_note: string;
+  edited: boolean;
+}
