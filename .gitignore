@@ -4,6 +4,8 @@
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 *.secret
 
 # Python environments
@@ -24,15 +26,18 @@ pip-wheel-metadata/
 # Test & linter caches
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Node / Vite frontend
+# Node / Vite / Cloudflare Pages frontend
 node_modules/
 dist/
 dist-ssr/
+coverage/
 .vite/
+.wrangler/
 *.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
@@ -42,6 +47,7 @@ pnpm-debug.log*
 # Generated exports & local logs
 *.log
 *.pdf
+briefready-*-brief.md
 tmp/
 temp/
 

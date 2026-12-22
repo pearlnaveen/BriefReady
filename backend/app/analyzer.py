@@ -22,14 +22,20 @@ from .prompts import (
     build_decision_review_prompt,
 )
 from .providers import (
+    DEADLINE_EXCEEDED_MESSAGE,
     LLMProvider,
+    MIN_CALL_BUDGET_SECONDS,
     ProviderFailure,
     ProviderNotConfigured,
+    analysis_deadline,
     create_provider,
+    effective_call_timeout,
+    get_remaining_deadline_seconds,
 )
 from .schemas import (
     ALLOWED_CATEGORIES,
     SCHEMA_VERSION,
+    AcceptanceCriterion,
     AmbiguityFlag,
     AnalysisResponse,
     BriefDraft,
@@ -261,8 +267,10 @@ def _lowercase_first_if_safe(text: str) -> str:
 
 def format_scope_summary(confirmed_scope: list[str]) -> str:
     """
-    Build a readable, properly punctuated natural-language scope summary
-    from deduplicated confirmed requirement statements.
+    Build a neutral, properly punctuated scope summary from deduplicated
+    confirmed requirement statements without attaching trailing items as nested
+    clauses onto the lead sentence (e.g., never emitting synthetic
+    "<lead> that includes <item>" relationships).
     """
     items: list[str] = []
     seen_keys: set[str] = set()
@@ -285,7 +293,8 @@ def format_scope_summary(confirmed_scope: list[str]) -> str:
     lead = _strip_end_punct(items[0])
     rest = [_strip_end_punct(item) for item in items[1:]]
 
-    # Naturally fold trailing "Include X", "Include Y" clauses onto the lead statement.
+    # Keep trailing "Include X" items as independent peer scope items rather than
+    # attaching them as relative clauses ("that includes ...") to the previous noun phrase.
     included_clauses: list[str] = []
     other_sentences: list[str] = []
     for clause in rest:
@@ -297,11 +306,11 @@ def format_scope_summary(confirmed_scope: list[str]) -> str:
                 continue
         other_sentences.append(_ensure_sentence(clause))
 
-    parts: list[str] = []
+    parts: list[str] = [_ensure_sentence(lead)]
     if included_clauses:
-        parts.append(f"{lead} that includes {_join_natural_list(included_clauses)}.")
-    else:
-        parts.append(_ensure_sentence(lead))
+        parts.append(
+            f"Additional confirmed scope includes {_join_natural_list(included_clauses)}."
+        )
 
     parts.extend(other_sentences)
     return " ".join(parts)
@@ -319,8 +328,13 @@ def merge_review_decisions(
     max_added: int = 5,
 ) -> tuple[AnalysisResponse, int, int]:
     """
-    Validate and merge domain-agnostic second-pass unresolved decisions onto an
-    already-verified AnalysisResponse.
+    Validate, deduplicate, prioritize, and merge domain-agnostic second-pass
+    unresolved decisions onto an already-verified AnalysisResponse.
+
+    Candidates are filtered and deduplicated BEFORE sorting stably by priority
+    (high -> medium -> low) and applying `max_added`, so high-impact structural
+    or architectural decisions are never silently dropped behind lower-priority
+    items occupying earlier slots in the raw model output.
 
     Never alters confirmed/unclear requirements, evidence quotes, ambiguity flags,
     or the deliverables checklist.
@@ -328,23 +342,27 @@ def merge_review_decisions(
     Returns: (updated_response, added_count, filtered_irrelevant_count)
     """
     existing_decision_keys = {
-        _normalize_key(d.decision) for d in base_response.unresolved_decisions
+        _question_dedupe_key(d.decision) for d in base_response.unresolved_decisions
     }
     existing_question_keys = {
         _question_dedupe_key(q.question) for q in base_response.client_questions
     }
     existing_flag_keys = {
-        _normalize_key(f.term) for f in base_response.ambiguity_flags
+        _question_dedupe_key(f.term) for f in base_response.ambiguity_flags
     }
     existing_flag_q_keys = {
         _question_dedupe_key(f.clarification_needed)
         for f in base_response.ambiguity_flags
     }
 
+    ordered_raw = sorted(
+        enumerate(review_output.unresolved_decisions),
+        key=lambda pair: (_PRIORITY_ORDER.get(pair[1].priority, 1), pair[0]),
+    )
     added_decisions: list[UnresolvedDecision] = []
     filtered_irrelevant = 0
 
-    for raw_dec in review_output.unresolved_decisions:
+    for _original_idx, raw_dec in ordered_raw:
         decision = raw_dec.decision.strip()
         suggested_q = raw_dec.suggested_question.strip()
         if not decision or not suggested_q:
@@ -352,15 +370,12 @@ def merge_review_decisions(
 
         if _is_irrelevant_for_request(f"{decision} {suggested_q}", source):
             filtered_irrelevant += 1
-            logger.info(
+            logger.debug(
                 "Filtered irrelevant second-pass decision: %s", decision
             )
             continue
 
-        if len(added_decisions) >= max_added:
-            continue
-
-        dec_key = _normalize_key(decision)
+        dec_key = _question_dedupe_key(decision)
         q_key = _question_dedupe_key(suggested_q)
         if (
             dec_key in existing_decision_keys
@@ -368,6 +383,9 @@ def merge_review_decisions(
             or q_key in existing_question_keys
             or q_key in existing_flag_q_keys
         ):
+            continue
+
+        if len(added_decisions) >= max_added:
             continue
 
         existing_decision_keys.add(dec_key)
@@ -385,7 +403,10 @@ def merge_review_decisions(
     if not added_decisions:
         return base_response, 0, filtered_irrelevant
 
-    all_decisions = [*base_response.unresolved_decisions, *added_decisions]
+    all_decisions = sorted(
+        [*base_response.unresolved_decisions, *added_decisions],
+        key=lambda d: _PRIORITY_ORDER.get(d.priority, 1),
+    )
     updated_unresolved_fields = _dedupe_preserve_order(
         [
             *base_response.brief.unresolved_fields,
@@ -400,23 +421,119 @@ def merge_review_decisions(
         base_response.ambiguity_flags,
         all_decisions,
     )
+    updated_criteria = build_acceptance_criteria(
+        base_response.requirements,
+        base_response.ambiguity_flags,
+        all_decisions,
+    )
 
     candidate = base_response.model_copy(
         update={
             "unresolved_decisions": all_decisions,
             "brief": updated_brief,
             "client_questions": updated_questions,
+            "acceptance_criteria": updated_criteria,
         }
     )
     issues = validate_analysis_response(candidate, source, evidence_map)
     if issues:
         logger.warning(
-            "Second-pass decision merge failed integrity validation; keeping pass-1 output: %s",
-            issues,
+            "Second-pass decision merge failed integrity validation (%s issue(s)); keeping pass-1 output.",
+            len(issues),
         )
+        logger.debug("Second-pass merge validation details: %s", issues)
         return base_response, 0, filtered_irrelevant
 
     return candidate, len(added_decisions), filtered_irrelevant
+
+
+_UNSTATED_OBJECTIVE_FALLBACK = (
+    "The overall project objective has not been explicitly stated in the request."
+)
+
+# Light stopwords ignored when checking conservative lexical overlap between
+# `brief.objective` and `brief.scope_summary` (not a proof of semantic equivalence).
+_OBJECTIVE_OVERLAP_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "to",
+        "of",
+        "for",
+        "with",
+        "in",
+        "on",
+        "at",
+        "by",
+        "is",
+        "are",
+        "be",
+        "it",
+        "its",
+        "that",
+        "this",
+        "as",
+        "from",
+        "additional",
+        "confirmed",
+        "scope",
+        "includes",
+        "include",
+        "including",
+        "build",
+        "create",
+        "develop",
+        "make",
+        "deliver",
+        "requested",
+        "project",
+    }
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) > 1 and tok not in _OBJECTIVE_OVERLAP_STOPWORDS
+    }
+
+
+def _has_excessive_objective_overlap(
+    objective: str,
+    scope_summary: str,
+    confirmed_scope: list[str],
+) -> bool:
+    """
+    Conservatively detect when an LLM-generated objective merely restates the
+    scope summary or confirmed scope items using lexical equality, containment,
+    or high token overlap. Does NOT claim general semantic-equivalence proof.
+    """
+    obj_key = _normalize_key(_strip_end_punct(objective))
+    summary_key = _normalize_key(_strip_end_punct(scope_summary))
+    if not obj_key:
+        return True
+    if obj_key == summary_key:
+        return True
+    if any(obj_key == _normalize_key(_strip_end_punct(item)) for item in confirmed_scope):
+        return True
+    if not confirmed_scope:
+        return False
+    if obj_key in summary_key and len(obj_key.split()) >= 3:
+        return True
+
+    obj_tokens = _content_tokens(objective)
+    summary_tokens = _content_tokens(scope_summary)
+    if not obj_tokens or not summary_tokens:
+        return False
+
+    shared = len(obj_tokens & summary_tokens)
+    containment = shared / len(obj_tokens)
+    jaccard = shared / len(obj_tokens | summary_tokens)
+    return containment >= 0.85 or jaccard >= 0.70
 
 
 def build_brief(
@@ -436,21 +553,17 @@ def build_brief(
     project_title = llm_output.project_title.strip() or "Project Request Brief"
     scope_summary = format_scope_summary(confirmed_scope)
 
-    raw_objective = llm_output.objective.strip()
-    if raw_objective:
-        objective = _ensure_sentence(raw_objective)
-    elif confirmed_scope:
-        objective = _ensure_sentence(confirmed_scope[0])
+    raw_objective = re.sub(r"\s+", " ", llm_output.objective).strip()
+    if not raw_objective:
+        objective = _UNSTATED_OBJECTIVE_FALLBACK
     else:
-        objective = "Clarify the requested project scope before implementation."
-
-    # Avoid verbatim duplication between objective and scope_summary when possible.
-    if (
-        raw_objective
-        and _normalize_key(objective) == _normalize_key(scope_summary)
-        and len(confirmed_scope) == 1
-    ):
-        objective = _ensure_sentence(f"Deliver the requested project: {_lowercase_first_if_safe(_strip_end_punct(confirmed_scope[0]))}")
+        candidate_objective = _ensure_sentence(raw_objective)
+        if _has_excessive_objective_overlap(
+            candidate_objective, scope_summary, confirmed_scope
+        ):
+            objective = _UNSTATED_OBJECTIVE_FALLBACK
+        else:
+            objective = candidate_objective
 
     return BriefDraft(
         project_title=project_title,
@@ -540,6 +653,123 @@ def build_client_questions(
     return questions
 
 
+MAX_ACCEPTANCE_CRITERIA = 20
+
+
+def build_acceptance_criteria(
+    requirements: list[Requirement],
+    ambiguity_flags: list[AmbiguityFlag],
+    unresolved_decisions: list[UnresolvedDecision],
+    max_total: int = MAX_ACCEPTANCE_CRITERIA,
+) -> list[AcceptanceCriterion]:
+    """
+    Deterministically derive two strictly separated tiers of acceptance criteria:
+
+    1. Explicit (`basis="explicit"`, `requires_confirmation=False`):
+       Directly backed by a confirmed requirement and its exact verified evidence_quote.
+    2. Suggested (`basis="suggested"`, `requires_confirmation=True`, `evidence_quote=None`):
+       Testable proposals tied to open items/confirmed context that require client confirmation.
+       Never added to `confirmed_scope` and never satisfy project readiness.
+    """
+    criteria: list[AcceptanceCriterion] = []
+    seen_keys: set[str] = set()
+
+    def _add(item: AcceptanceCriterion) -> None:
+        if len(criteria) >= max_total:
+            return
+        key = _normalize_key(item.criterion)
+        if not key or key in seen_keys:
+            return
+        seen_keys.add(key)
+        criteria.append(item)
+
+    has_confirmed = False
+    for req in requirements:
+        if req.status != "confirmed" or not req.evidence_quote:
+            continue
+        has_confirmed = True
+        statement = _strip_end_punct(req.statement)
+        if not statement:
+            continue
+        _add(
+            AcceptanceCriterion(
+                id=f"AC-{len(criteria) + 1:03d}",
+                criterion=_ensure_sentence(statement),
+                basis="explicit",
+                source_requirement_id=req.id,
+                evidence_quote=req.evidence_quote,
+                requires_confirmation=False,
+            )
+        )
+
+    for req in requirements:
+        if req.status != "unclear":
+            continue
+        statement = _strip_end_punct(req.statement)
+        if not statement:
+            continue
+        _add(
+            AcceptanceCriterion(
+                id=f"AC-{len(criteria) + 1:03d}",
+                criterion=f"Define measurable acceptance conditions for: {statement}.",
+                basis="suggested",
+                source_requirement_id=None,
+                evidence_quote=None,
+                requires_confirmation=True,
+            )
+        )
+
+    for flag in ambiguity_flags:
+        term = flag.term.strip()
+        if not term:
+            continue
+        _add(
+            AcceptanceCriterion(
+                id=f"AC-{len(criteria) + 1:03d}",
+                criterion=f"Confirm measurable pass/fail criteria for '{term}' before sign-off.",
+                basis="suggested",
+                source_requirement_id=None,
+                evidence_quote=None,
+                requires_confirmation=True,
+            )
+        )
+
+    for dec in unresolved_decisions:
+        decision = _strip_end_punct(dec.decision)
+        if not decision:
+            continue
+        _add(
+            AcceptanceCriterion(
+                id=f"AC-{len(criteria) + 1:03d}",
+                criterion=f"Confirm and document the agreed decision for: {decision}.",
+                basis="suggested",
+                source_requirement_id=None,
+                evidence_quote=None,
+                requires_confirmation=True,
+            )
+        )
+
+    # Concise, neutral baseline proposals only when confirmed scope exists.
+    if has_confirmed:
+        baseline_proposals = (
+            "Agreed deliverables function consistently across the client's target devices and browsers.",
+            "User-facing content and media meet the client's agreed completeness and accessibility expectations.",
+        )
+        for proposal in baseline_proposals:
+            _add(
+                AcceptanceCriterion(
+                    id=f"AC-{len(criteria) + 1:03d}",
+                    criterion=proposal,
+                    basis="suggested",
+                    source_requirement_id=None,
+                    evidence_quote=None,
+                    requires_confirmation=True,
+                )
+            )
+
+    return criteria
+
+
 def validate_analysis_response(
     response: AnalysisResponse,
     source: str,
@@ -591,6 +821,23 @@ def validate_analysis_response(
                 f"Brief confirmed_scope contains unconfirmed item: '{scope_item}'."
             )
 
+    # Enforce the deterministic scope-summary generation contract (note: this
+    # guards against synthetic clause attachment and omitted confirmed items,
+    # rather than claiming general NLP semantic-equivalence verification).
+    if "that includes" in response.brief.scope_summary.lower() and not any(
+        "that includes" in item.lower() for item in response.brief.confirmed_scope
+    ):
+        issues.append(
+            "Brief scope_summary contains synthetic nested 'that includes' wording "
+            "not present in confirmed_scope."
+        )
+    expected_summary = format_scope_summary(response.brief.confirmed_scope)
+    if response.brief.scope_summary != expected_summary:
+        issues.append(
+            "Brief scope_summary does not match the deterministic neutral summary "
+            "for confirmed_scope."
+        )
+
     seen_checklist_ids: set[str] = set()
     for item in response.deliverables_checklist:
         if item.id in seen_checklist_ids:
@@ -632,6 +879,46 @@ def validate_analysis_response(
         seen_question_ids.add(question.id)
         if not question.question.strip():
             issues.append(f"Client question {question.id} cannot be empty.")
+
+    seen_ac_ids: set[str] = set()
+    for ac in response.acceptance_criteria:
+        if ac.id in seen_ac_ids:
+            issues.append(f"Duplicate acceptance criterion ID: {ac.id}.")
+        seen_ac_ids.add(ac.id)
+        if ac.basis == "explicit":
+            if ac.requires_confirmation is not False:
+                issues.append(
+                    f"Explicit acceptance criterion {ac.id} must have requires_confirmation=False."
+                )
+            source_req = req_by_id.get(ac.source_requirement_id or "")
+            if source_req is None:
+                issues.append(
+                    f"Explicit acceptance criterion {ac.id} references unknown requirement "
+                    f"{ac.source_requirement_id}."
+                )
+                continue
+            if source_req.status != "confirmed":
+                issues.append(
+                    f"Explicit acceptance criterion {ac.id} must reference a confirmed requirement."
+                )
+            if ac.evidence_quote not in verified_span_texts or ac.evidence_quote not in source:
+                issues.append(
+                    f"Explicit acceptance criterion {ac.id} quote is not backed by a verified evidence span."
+                )
+        else:
+            if ac.requires_confirmation is not True:
+                issues.append(
+                    f"Suggested acceptance criterion {ac.id} must have requires_confirmation=True."
+                )
+            if ac.evidence_quote is not None:
+                issues.append(
+                    f"Suggested acceptance criterion {ac.id} must not include an evidence_quote."
+                )
+            if ac.source_requirement_id is not None and ac.source_requirement_id not in req_by_id:
+                issues.append(
+                    f"Suggested acceptance criterion {ac.id} references unknown requirement "
+                    f"{ac.source_requirement_id}."
+                )
 
     return issues
 
@@ -687,7 +974,7 @@ def build_analysis_response(
                 f"{statement} {client_question or ''}", source
             ):
                 filtered_missing_count += 1
-                logger.info(
+                logger.debug(
                     "Filtered irrelevant missing requirement for request: %s",
                     statement,
                 )
@@ -767,34 +1054,41 @@ def build_analysis_response(
         # Strict validation: do not construct or return a partially validated response.
         return None, issues, rejected_count
 
+    ordered_raw_decisions = sorted(
+        enumerate(llm_output.unresolved_decisions),
+        key=lambda pair: (_PRIORITY_ORDER.get(pair[1].priority, 1), pair[0]),
+    )
     unresolved_decisions: list[UnresolvedDecision] = []
     seen_decisions: set[str] = set()
+    seen_decision_questions: set[str] = set()
     filtered_decision_count = 0
 
-    for raw_dec in llm_output.unresolved_decisions:
+    for _idx, raw_dec in ordered_raw_decisions:
         decision = raw_dec.decision.strip()
         if not decision:
             continue
+        suggested_q = raw_dec.suggested_question.strip() or f"Could you clarify: {decision}?"
         if _is_irrelevant_for_request(
-            f"{decision} {raw_dec.suggested_question}", source
+            f"{decision} {suggested_q}", source
         ):
             filtered_decision_count += 1
-            logger.info(
+            logger.debug(
                 "Filtered irrelevant unresolved decision for request: %s",
                 decision,
             )
             continue
-        dec_key = _normalize_key(decision)
-        if dec_key in seen_decisions:
+        dec_key = _question_dedupe_key(decision)
+        q_key = _question_dedupe_key(suggested_q)
+        if dec_key in seen_decisions or q_key in seen_decision_questions:
             continue
         seen_decisions.add(dec_key)
+        seen_decision_questions.add(q_key)
         unresolved_decisions.append(
             UnresolvedDecision(
                 decision=decision,
                 why_it_matters=raw_dec.why_it_matters.strip()
                 or "Affects project scope, estimate, or delivery.",
-                suggested_question=raw_dec.suggested_question.strip()
-                or f"Could you clarify: {decision}?",
+                suggested_question=suggested_q,
                 priority=raw_dec.priority,
             )
         )
@@ -820,6 +1114,9 @@ def build_analysis_response(
     client_questions = build_client_questions(
         requirements, ambiguity_flags, unresolved_decisions
     )
+    acceptance_criteria = build_acceptance_criteria(
+        requirements, ambiguity_flags, unresolved_decisions
+    )
 
     response = AnalysisResponse.model_validate(
         {
@@ -830,6 +1127,7 @@ def build_analysis_response(
             "brief": brief.model_dump(),
             "deliverables_checklist": [c.model_dump() for c in checklist],
             "client_questions": [q.model_dump() for q in client_questions],
+            "acceptance_criteria": [ac.model_dump() for ac in acceptance_criteria],
             "analysis_note": _DEFAULT_ANALYSIS_NOTE,
         }
     )
@@ -935,8 +1233,9 @@ def call_ollama(
         ],
     }
 
+    call_timeout = effective_call_timeout(settings.ollama_timeout)
     try:
-        with httpx.Client(timeout=settings.ollama_timeout) as client:
+        with httpx.Client(timeout=call_timeout) as client:
             response = client.post(url, json=payload)
             response.raise_for_status()
         result = response.json()
@@ -973,7 +1272,12 @@ def call_ollama(
     try:
         data = json.loads(content)
     except json.JSONDecodeError as exc:
-        logger.warning("Invalid JSON from Ollama: %s", content[:500])
+        logger.warning(
+            "Invalid JSON from Ollama (length=%s, line=%s, col=%s).",
+            len(content),
+            exc.lineno,
+            exc.colno,
+        )
         raise AnalyzerFailure("Ollama generated invalid JSON.") from exc
 
     if not isinstance(data, dict):
@@ -1013,8 +1317,9 @@ def call_ollama_decision_review(
         ],
     }
 
+    call_timeout = effective_call_timeout(settings.ollama_timeout)
     try:
-        with httpx.Client(timeout=settings.ollama_timeout) as client:
+        with httpx.Client(timeout=call_timeout) as client:
             response = client.post(url, json=payload)
             response.raise_for_status()
         result = response.json()
@@ -1117,142 +1422,198 @@ def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse
     feedback: str | None = None
     max_attempts = 2
 
-    for attempt in range(1, max_attempts + 1):
-        logger.info(
-            "Starting hybrid analysis attempt %s/%s using provider=%s model=%s (%s evidence spans, %s ambiguity candidates)",
-            attempt,
-            max_attempts,
-            provider.name,
-            provider.model,
-            len(evidence_spans),
-            len(ambiguity_candidates),
-        )
-
-        try:
-            raw_data = provider.generate_classification(
-                source, evidence_spans, ambiguity_candidates, feedback
-            )
-            logger.debug(
-                "Attempt %s raw evidence IDs: %s",
-                attempt,
-                _summarize_raw_evidence_ids(raw_data),
-            )
-            llm_output = LLMClassificationOutput.model_validate(raw_data)
-            logger.debug(
-                "Attempt %s parsed requirement evidence IDs: %s",
-                attempt,
-                [(r.status, r.evidence_id) for r in llm_output.requirements],
-            )
-
-            validated, issues, _rejected_count = build_analysis_response(
-                llm_output, source, evidence_spans, ambiguity_candidates
-            )
-
-            if issues or validated is None:
-                _log_diagnostics(attempt, "evidence_error")
+    with analysis_deadline(settings.analysis_timeout_seconds):
+        for attempt in range(1, max_attempts + 1):
+            remaining = get_remaining_deadline_seconds()
+            if remaining is not None and remaining < MIN_CALL_BUDGET_SECONDS:
+                _log_diagnostics(attempt, "deadline_exceeded")
                 logger.warning(
-                    "Evidence validation failed on attempt %s: %s",
+                    "Analysis time budget exhausted before attempt %s/%s.",
                     attempt,
-                    issues,
+                    max_attempts,
                 )
-                if attempt < max_attempts:
-                    feedback = (
-                        "\n".join(f"- {issue}" for issue in issues)
-                        + f"\n\nUse ONLY these valid evidence IDs: {valid_ids}\n"
-                        "Set evidence_id to null when status is 'missing'."
-                    )
-                    continue
+                raise AnalyzerFailure(DEADLINE_EXCEEDED_MESSAGE)
 
-                raise AnalyzerFailure(
-                    "Evidence validation failed after all retry attempts: "
-                    + " | ".join(issues)
-                )
-
-            # Focused, domain-agnostic second pass ONLY when pass 1 returned zero
-            # missing requirements and zero unresolved decisions.
-            second_pass_ran = False
-            second_pass_outcome = "skipped"
-            second_pass_added = 0
-            needs_review = not validated.unresolved_decisions and not any(
-                r.status == "missing" for r in validated.requirements
-            )
-            if needs_review and hasattr(provider, "generate_decision_review"):
-                second_pass_ran = True
-                try:
-                    confirmed_stmts = [
-                        r.statement for r in validated.requirements if r.status == "confirmed"
-                    ]
-                    amb_terms = [f.term for f in validated.ambiguity_flags]
-                    raw_review = provider.generate_decision_review(
-                        source, confirmed_stmts, amb_terms
-                    )
-                    review_output = LLMDecisionReviewOutput.model_validate(raw_review)
-                    evidence_map = _build_evidence_map(
-                        evidence_spans, ambiguity_candidates
-                    )
-                    validated, second_pass_added, _filtered = merge_review_decisions(
-                        validated, review_output, source, evidence_map
-                    )
-                    second_pass_outcome = "passed"
-                except (
-                    ProviderFailure,
-                    ProviderNotConfigured,
-                    AnalyzerFailure,
-                    ValidationError,
-                ) as exc:
-                    second_pass_outcome = "failed_kept_pass1"
-                    logger.warning(
-                        "Second-pass decision review failed (%s); keeping verified pass-1 output.",
-                        exc,
-                    )
-
-            _log_diagnostics(
-                attempt,
-                "passed",
-                validated,
-                second_pass_ran=second_pass_ran,
-                second_pass_outcome=second_pass_outcome,
-                second_pass_added=second_pass_added,
-            )
             logger.info(
-                "Hybrid analysis completed cleanly on attempt %s using provider=%s.",
+                "Starting hybrid analysis attempt %s/%s using provider=%s model=%s (%s evidence spans, %s ambiguity candidates)",
                 attempt,
+                max_attempts,
                 provider.name,
+                provider.model,
+                len(evidence_spans),
+                len(ambiguity_candidates),
             )
-            return validated
 
-        except ValidationError as exc:
-            _log_diagnostics(attempt, "schema_error")
-            logger.warning(
-                "LLM schema validation failed on attempt %s: %s",
-                attempt,
-                exc,
-            )
-            if attempt == max_attempts:
+            try:
+                raw_data = provider.generate_classification(
+                    source, evidence_spans, ambiguity_candidates, feedback
+                )
+                logger.debug(
+                    "Attempt %s raw evidence IDs: %s",
+                    attempt,
+                    _summarize_raw_evidence_ids(raw_data),
+                )
+                llm_output = LLMClassificationOutput.model_validate(raw_data)
+                logger.debug(
+                    "Attempt %s parsed requirement evidence IDs: %s",
+                    attempt,
+                    [(r.status, r.evidence_id) for r in llm_output.requirements],
+                )
+
+                validated, issues, _rejected_count = build_analysis_response(
+                    llm_output, source, evidence_spans, ambiguity_candidates
+                )
+
+                if issues or validated is None:
+                    _log_diagnostics(attempt, "evidence_error")
+                    logger.warning(
+                        "Evidence validation failed on attempt %s (%s issue(s)).",
+                        attempt,
+                        len(issues),
+                    )
+                    logger.debug(
+                        "Evidence validation issue details on attempt %s: %s",
+                        attempt,
+                        issues,
+                    )
+                    if attempt < max_attempts:
+                        remaining = get_remaining_deadline_seconds()
+                        if (
+                            remaining is not None
+                            and remaining < MIN_CALL_BUDGET_SECONDS
+                        ):
+                            _log_diagnostics(attempt, "deadline_exceeded")
+                            raise AnalyzerFailure(DEADLINE_EXCEEDED_MESSAGE)
+                        feedback = (
+                            "\n".join(f"- {issue}" for issue in issues)
+                            + f"\n\nUse ONLY these valid evidence IDs: {valid_ids}\n"
+                            "Set evidence_id to null when status is 'missing'."
+                        )
+                        continue
+
+                    raise AnalyzerFailure(
+                        "Evidence validation failed after all retry attempts: "
+                        + " | ".join(issues)
+                    )
+
+                # Focused, domain-agnostic second pass ONLY when pass 1 returned zero
+                # missing requirements and zero unresolved decisions.
+                second_pass_ran = False
+                second_pass_outcome = "skipped"
+                second_pass_added = 0
+                needs_review = not validated.unresolved_decisions and not any(
+                    r.status == "missing" for r in validated.requirements
+                )
+                if needs_review and hasattr(provider, "generate_decision_review"):
+                    remaining = get_remaining_deadline_seconds()
+                    if (
+                        remaining is not None
+                        and remaining < MIN_CALL_BUDGET_SECONDS
+                    ):
+                        second_pass_outcome = "skipped_budget_exhausted"
+                        logger.warning(
+                            "Skipping second-pass decision review because analysis time "
+                            "budget is exhausted; keeping verified pass-1 output."
+                        )
+                    else:
+                        second_pass_ran = True
+                        try:
+                            confirmed_stmts = [
+                                r.statement
+                                for r in validated.requirements
+                                if r.status == "confirmed"
+                            ]
+                            amb_terms = [f.term for f in validated.ambiguity_flags]
+                            raw_review = provider.generate_decision_review(
+                                source, confirmed_stmts, amb_terms
+                            )
+                            review_output = LLMDecisionReviewOutput.model_validate(
+                                raw_review
+                            )
+                            evidence_map = _build_evidence_map(
+                                evidence_spans, ambiguity_candidates
+                            )
+                            (
+                                validated,
+                                second_pass_added,
+                                _filtered,
+                            ) = merge_review_decisions(
+                                validated, review_output, source, evidence_map
+                            )
+                            second_pass_outcome = "passed"
+                        except (
+                            ProviderFailure,
+                            ProviderNotConfigured,
+                            AnalyzerFailure,
+                            ValidationError,
+                        ) as exc:
+                            second_pass_outcome = "failed_kept_pass1"
+                            logger.warning(
+                                "Second-pass decision review failed (%s); keeping verified pass-1 output.",
+                                type(exc).__name__,
+                            )
+                            logger.debug(
+                                "Second-pass failure detail: %s",
+                                exc,
+                            )
+
+                _log_diagnostics(
+                    attempt,
+                    "passed",
+                    validated,
+                    second_pass_ran=second_pass_ran,
+                    second_pass_outcome=second_pass_outcome,
+                    second_pass_added=second_pass_added,
+                )
+                logger.info(
+                    "Hybrid analysis completed cleanly on attempt %s using provider=%s.",
+                    attempt,
+                    provider.name,
+                )
+                return validated
+
+            except ValidationError as exc:
+                _log_diagnostics(attempt, "schema_error")
+                error_summary = [
+                    {"loc": err.get("loc"), "type": err.get("type")}
+                    for err in exc.errors(include_input=False)
+                ]
+                logger.warning(
+                    "LLM schema validation failed on attempt %s (%s error(s)): %s",
+                    attempt,
+                    len(error_summary),
+                    error_summary,
+                )
+                logger.debug(
+                    "LLM schema validation detail on attempt %s: %s",
+                    attempt,
+                    exc,
+                )
+                if attempt == max_attempts:
+                    raise AnalyzerFailure(
+                        "Generated response failed schema validation: " + str(exc)
+                    ) from exc
+
+                feedback = (
+                    "Your previous JSON did not match the required schema:\n"
+                    f"{str(exc)[:1500]}\n"
+                    f"Use ONLY these valid evidence IDs: {valid_ids}"
+                )
+
+            except ProviderNotConfigured as exc:
+                raise AnalyzerNotConfigured(str(exc)) from exc
+
+            except ProviderFailure as exc:
+                raise AnalyzerFailure(str(exc)) from exc
+
+            except (AnalyzerNotConfigured, AnalyzerFailure):
+                raise
+
+            except Exception as exc:
+                logger.exception("Unexpected analysis error.")
                 raise AnalyzerFailure(
-                    "Generated response failed schema validation: " + str(exc)
+                    "Unexpected error during project analysis."
                 ) from exc
-
-            feedback = (
-                "Your previous JSON did not match the required schema:\n"
-                f"{str(exc)[:1500]}\n"
-                f"Use ONLY these valid evidence IDs: {valid_ids}"
-            )
-
-        except ProviderNotConfigured as exc:
-            raise AnalyzerNotConfigured(str(exc)) from exc
-
-        except ProviderFailure as exc:
-            raise AnalyzerFailure(str(exc)) from exc
-
-        except (AnalyzerNotConfigured, AnalyzerFailure):
-            raise
-
-        except Exception as exc:
-            logger.exception("Unexpected analysis error.")
-            raise AnalyzerFailure(
-                "Unexpected error during project analysis."
-            ) from exc
 
     raise AnalyzerFailure("Analysis failed after all retry attempts.")
 

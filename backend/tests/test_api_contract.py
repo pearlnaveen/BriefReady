@@ -132,6 +132,7 @@ def test_analyze_200_matches_frontend_response_shape():
         "brief",
         "deliverables_checklist",
         "client_questions",
+        "acceptance_criteria",
         "analysis_note",
     }
     assert set(body.keys()) == expected_top_keys

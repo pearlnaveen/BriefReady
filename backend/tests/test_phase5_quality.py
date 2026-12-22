@@ -40,8 +40,9 @@ def test_scope_summary_joins_include_clauses_naturally():
     )
     assert (
         summary
-        == "Build a personal portfolio website that includes an About page and a Projects gallery."
+        == "Build a personal portfolio website. Additional confirmed scope includes an About page and a Projects gallery."
     )
+    assert "that includes" not in summary.lower()
 
 
 def test_scope_summary_handles_three_include_clauses_and_punctuation():
@@ -54,7 +55,7 @@ def test_scope_summary_handles_three_include_clauses_and_punctuation():
     )
     assert (
         summary
-        == "Build a personal portfolio website that includes an About page and a Projects gallery."
+        == "Build a personal portfolio website. Additional confirmed scope includes an About page and a Projects gallery."
     )
 
     three = format_scope_summary(
@@ -67,7 +68,7 @@ def test_scope_summary_handles_three_include_clauses_and_punctuation():
     )
     assert (
         three
-        == "Build a website that includes an About page, a Projects gallery, and a Blog section."
+        == "Build a website. Additional confirmed scope includes an About page, a Projects gallery, and a Blog section."
     )
 
 
@@ -79,7 +80,7 @@ def test_scope_summary_preserves_acronyms_and_deduplicates():
             "Include API documentation.",
         ]
     )
-    assert summary == "Build a web app that includes API documentation."
+    assert summary == "Build a web app. Additional confirmed scope includes API documentation."
 
 
 def test_scope_summary_separates_independent_sentences_with_periods():
@@ -215,11 +216,12 @@ def test_portfolio_input_derives_relevant_missing_decisions_when_llm_omits_them(
     assert added == 5
     assert filtered == 1
 
-    # Scope summary formatted naturally
+    # Scope summary formatted neutrally without false parent-child attachment
     assert (
         result.brief.scope_summary
-        == "Build a personal portfolio website that includes an About page and a Projects gallery."
+        == "Build a personal portfolio website. Additional confirmed scope includes an About page and a Projects gallery."
     )
+    assert "that includes" not in result.brief.scope_summary.lower()
 
     # Confirmed scope strictly retains ONLY explicitly confirmed items
     assert len(result.brief.confirmed_scope) == 2
@@ -418,7 +420,7 @@ def test_pdf_portfolio_and_multipage_layout_validity():
             "brief": {
                 "project_title": "Personal Portfolio Website",
                 "objective": "Showcase personal background and completed projects online.",
-                "scope_summary": "Build a personal portfolio website that includes an About page and a Projects gallery.",
+                "scope_summary": "Build a personal portfolio website. Additional confirmed scope includes an About page and a Projects gallery.",
                 "confirmed_scope": [
                     "Build a personal portfolio website.",
                     "Include an About page and a Projects gallery.",

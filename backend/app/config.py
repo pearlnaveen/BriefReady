@@ -23,6 +23,12 @@ class Settings(BaseSettings):
 
     frontend_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_request_chars: int = 12000
+    # Shared total deadline across pass-1 retries and pass-2 review (kept below frontend 260s timeout).
+    analysis_timeout_seconds: float = 240.0
+    # Lightweight per-process rate limit for POST /api/analyze (see deployment docs for limitations).
+    rate_limit_enabled: bool = True
+    rate_limit_max_requests: int = 15
+    rate_limit_window_seconds: int = 60
 
     @field_validator("llm_provider")
     @classmethod

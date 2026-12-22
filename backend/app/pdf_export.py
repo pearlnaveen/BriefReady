@@ -251,6 +251,16 @@ def _status_colors(status: str) -> tuple[colors.Color, colors.Color]:
     return _MISSING_BG, _MISSING_FG
 
 
+def _checklist_spec_label(status: str) -> str:
+    """Human-readable specification clarity label (keeps wire values backward-compatible)."""
+    return "Confirmed scope" if status.lower() == "ready" else "Needs confirmation"
+
+
+def _checklist_completion_label(is_done: bool) -> str:
+    """Human-readable delivery completion label independent of requirement clarity."""
+    return "Completed" if is_done else "Not started"
+
+
 def _section_heading(title: str, styles: dict[str, ParagraphStyle]) -> list:
     return [
         Paragraph(_safe_text(title), styles["section"]),
@@ -264,6 +274,48 @@ def _section_heading(title: str, styles: dict[str, ParagraphStyle]) -> list:
     ]
 
 
+def _format_updated_at(value: str | None) -> str:
+    """Format an ISO-8601 timestamp into a readable UTC string for the PDF."""
+    if not value or not value.strip():
+        return ""
+    raw = value.strip()
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+            return parsed.strftime("%Y-%m-%d %H:%M UTC")
+        return parsed.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return raw
+
+
+def _chunk_long_text(text: str, max_chars: int = 900) -> list[str]:
+    """
+    Split oversized client answers on paragraph/word boundaries so a single
+    table cell never exceeds one PDF page height and triggers a LayoutError.
+    """
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > max_chars:
+        split_at = remaining.rfind("\n\n", 0, max_chars)
+        if split_at == -1:
+            split_at = remaining.rfind("\n", 0, max_chars)
+        if split_at == -1:
+            split_at = remaining.rfind(" ", 0, max_chars)
+        if split_at <= 0:
+            split_at = max_chars
+        chunks.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 def _append_section_with_table(
     story: list,
     title: str,
@@ -273,12 +325,14 @@ def _append_section_with_table(
     row_bg_overrides: dict[int, tuple[int, colors.Color]] | None,
     styles: dict[str, ParagraphStyle],
     max_keep_together_rows: int = 6,
+    intro: Paragraph | None = None,
 ) -> None:
     """
     Append a section heading + table while guaranteeing the heading is NEVER
     orphaned at the bottom of a page without its header and at least its first row.
     """
     heading = _section_heading(title, styles)
+    lead = [*heading, intro, Spacer(1, 4)] if intro is not None else heading
     data_count = len(rows) - 1  # Exclude header row.
 
     def _build_styled_table(tbl_rows: list[list], row_offset: int = 0) -> Table:
@@ -296,14 +350,14 @@ def _append_section_with_table(
         return tbl
 
     if data_count <= max_keep_together_rows:
-        story.append(KeepTogether([*heading, _build_styled_table(rows, row_offset=0)]))
+        story.append(KeepTogether([*lead, _build_styled_table(rows, row_offset=0)]))
         return
 
     # Keep heading + column header + first data row together, then let remaining rows flow.
     first_chunk = _build_styled_table(rows[:2], row_offset=0)
     rest_rows = [rows[0], *rows[2:]]
     rest_chunk = _build_styled_table(rest_rows, row_offset=1)
-    story.append(KeepTogether([*heading, first_chunk]))
+    story.append(KeepTogether([*lead, first_chunk]))
     story.append(Spacer(1, 2))
     story.append(rest_chunk)
 
@@ -713,11 +767,20 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
         )
 
     # 8. Deliverables Checklist (heading guaranteed to stay with header + first entry)
+    status_legend = Paragraph(
+        _safe_text(
+            "Status guide: Requirement status indicates how clearly the client specified "
+            "the scope. Checklist progress indicates whether the deliverable has been "
+            "completed. Project readiness indicates whether enough information is "
+            "available to proceed confidently."
+        ),
+        styles["small"],
+    )
     if payload.deliverables_checklist:
         rows = [
             [
-                Paragraph("Done", styles["th"]),
-                Paragraph("ID / Status", styles["th"]),
+                Paragraph("Progress", styles["th"]),
+                Paragraph("ID / Spec Status", styles["th"]),
                 Paragraph("Deliverable & Detail", styles["th"]),
             ]
         ]
@@ -725,20 +788,22 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
         for idx, item in enumerate(payload.deliverables_checklist, start=1):
             is_done = item.id in completed_set
             mark = "[x]" if is_done else "[ ]"
+            progress_text = _checklist_completion_label(is_done)
             mark_color = _CONFIRMED_FG if is_done else _MUTED
             st_bg, st_fg = _status_colors(item.status)
-            status_text = "READY" if item.status == "ready" else "TO CONFIRM"
+            status_text = _checklist_spec_label(item.status)
             ref = f" · {_safe_text(item.source_requirement_id)}" if item.source_requirement_id else ""
             chk_overrides[idx] = (1, st_bg)
             rows.append(
                 [
                     Paragraph(
-                        f'<font color="{_hex(mark_color)}"><b>{mark}</b></font>',
+                        f'<font color="{_hex(mark_color)}"><b>{mark}</b><br/>'
+                        f"{_safe_text(progress_text)}</font>",
                         styles["badge"],
                     ),
                     Paragraph(
                         f"<b>{_safe_text(item.id)}</b>{ref}<br/>"
-                        f'<font color="{_hex(st_fg)}"><b>{status_text}</b></font>',
+                        f'<font color="{_hex(st_fg)}"><b>{_safe_text(status_text)}</b></font>',
                         styles["small"],
                     ),
                     Paragraph(
@@ -751,16 +816,19 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
             story,
             "Deliverables Checklist",
             rows,
-            [15 * mm, 38 * mm, _CONTENT_WIDTH - 53 * mm],
+            [22 * mm, 42 * mm, _CONTENT_WIDTH - 64 * mm],
             _table_base_style,
             chk_overrides,
             styles,
+            intro=status_legend,
         )
     else:
         story.append(
             KeepTogether(
                 [
                     *_section_heading("Deliverables Checklist", styles),
+                    status_legend,
+                    Spacer(1, 4),
                     Paragraph("No checklist items generated.", styles["small"]),
                 ]
             )
@@ -812,7 +880,202 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
             )
         )
 
-    # 10. Disclaimer box
+    # 9b. Acceptance Criteria (optional two-tier section; omitted when empty)
+    explicit_ac = [ac for ac in payload.acceptance_criteria if ac.basis == "explicit"]
+    suggested_ac = [ac for ac in payload.acceptance_criteria if ac.basis == "suggested"]
+    if explicit_ac:
+        rows = [
+            [
+                Paragraph("ID / Basis", styles["th"]),
+                Paragraph("Criterion & Evidence Quote", styles["th"]),
+            ]
+        ]
+        ac_overrides: dict[int, tuple[int, colors.Color]] = {}
+        row_idx = 1
+        for ac in explicit_ac:
+            ref = f" · {_safe_text(ac.source_requirement_id)}" if ac.source_requirement_id else ""
+            chunks = _chunk_long_text(ac.criterion)
+            for part_idx, chunk in enumerate(chunks):
+                ac_overrides[row_idx] = (0, _CONFIRMED_BG)
+                if part_idx == 0:
+                    quote_html = (
+                        f'<br/><font color="{_hex(_MUTED)}"><i>Evidence: '
+                        f'"{_safe_text(ac.evidence_quote)}"</i></font>'
+                        if ac.evidence_quote
+                        else ""
+                    )
+                    rows.append(
+                        [
+                            Paragraph(
+                                f"<b>{_safe_text(ac.id)}</b>{ref}<br/>"
+                                f'<font color="{_hex(_CONFIRMED_FG)}"><b>Explicit</b></font>',
+                                styles["small"],
+                            ),
+                            Paragraph(f"<b>{_safe_text(chunk)}</b>{quote_html}", styles["small"]),
+                        ]
+                    )
+                else:
+                    rows.append(
+                        [
+                            Paragraph(
+                                f'<font color="{_hex(_MUTED)}">{_safe_text(ac.id)} (cont.)</font>',
+                                styles["small"],
+                            ),
+                            Paragraph(_safe_text(chunk), styles["small"]),
+                        ]
+                    )
+                row_idx += 1
+        _append_section_with_table(
+            story,
+            "Evidence-Supported Acceptance Criteria",
+            rows,
+            [38 * mm, _CONTENT_WIDTH - 38 * mm],
+            _table_base_style,
+            ac_overrides,
+            styles,
+        )
+
+    if suggested_ac:
+        suggested_intro = Paragraph(
+            _safe_text(
+                "Suggested proposals only. These criteria require client confirmation "
+                "and are not approved commitments or confirmed scope."
+            ),
+            styles["small"],
+        )
+        rows = [
+            [
+                Paragraph("ID / Status", styles["th"]),
+                Paragraph("Proposed Criterion (Needs Confirmation)", styles["th"]),
+            ]
+        ]
+        sug_overrides: dict[int, tuple[int, colors.Color]] = {}
+        row_idx = 1
+        for ac in suggested_ac:
+            chunks = _chunk_long_text(ac.criterion)
+            for part_idx, chunk in enumerate(chunks):
+                sug_overrides[row_idx] = (0, _SURFACE)
+                if part_idx == 0:
+                    rows.append(
+                        [
+                            Paragraph(
+                                f"<b>{_safe_text(ac.id)}</b><br/>"
+                                f'<font color="{_hex(_MUTED)}"><b>Needs confirmation</b></font>',
+                                styles["small"],
+                            ),
+                            Paragraph(_safe_text(chunk), styles["small"]),
+                        ]
+                    )
+                else:
+                    rows.append(
+                        [
+                            Paragraph(
+                                f'<font color="{_hex(_MUTED)}">{_safe_text(ac.id)} (cont.)</font>',
+                                styles["small"],
+                            ),
+                            Paragraph(_safe_text(chunk), styles["small"]),
+                        ]
+                    )
+                row_idx += 1
+        _append_section_with_table(
+            story,
+            "Suggested Acceptance Criteria (Requires Client Confirmation)",
+            rows,
+            [40 * mm, _CONTENT_WIDTH - 40 * mm],
+            _table_base_style,
+            sug_overrides,
+            styles,
+            intro=suggested_intro,
+        )
+
+    # 10. Client Clarification Responses (optional; omitted when empty)
+    if payload.clarification_responses:
+        clarification_intro = Paragraph(
+            _safe_text(
+                "Client-provided responses recorded independently from the original "
+                "AI analysis. These answers are not AI-verified evidence and do not "
+                "alter original requirements, evidence quotes, or ambiguity flags."
+            ),
+            styles["small"],
+        )
+        rows = [
+            [
+                Paragraph("Status", styles["th"]),
+                Paragraph("Decision ID", styles["th"]),
+                Paragraph("Question & Client-Provided Answer", styles["th"]),
+            ]
+        ]
+        clr_overrides: dict[int, tuple[int, colors.Color]] = {}
+        row_idx = 1
+        for item in payload.clarification_responses:
+            answer_raw = (item.answer or "").strip()
+            # Never display RESOLVED without a recorded client answer.
+            is_resolved = item.status == "resolved" and bool(answer_raw)
+            status_label = "RESOLVED" if is_resolved else "PENDING"
+            bg, fg = (
+                (_CONFIRMED_BG, _CONFIRMED_FG)
+                if is_resolved
+                else (_UNCLEAR_BG, _UNCLEAR_FG)
+            )
+            updated_label = _format_updated_at(item.updated_at)
+            id_html = f"<b>{_safe_text(item.decision_id)}</b>"
+            if updated_label:
+                id_html += (
+                    f'<br/><font color="{_hex(_MUTED)}">'
+                    f"Updated: {_safe_text(updated_label)}</font>"
+                )
+
+            answer_chunks = (
+                _chunk_long_text(answer_raw)
+                if answer_raw
+                else ["No client answer recorded yet."]
+            )
+            for part_idx, chunk in enumerate(answer_chunks):
+                clr_overrides[row_idx] = (0, bg)
+                if part_idx == 0:
+                    answer_html = (
+                        f"<b>{_safe_text(item.question)}</b><br/>"
+                        f'<font color="{_hex(_MUTED)}"><b>Client answer:</b></font> '
+                        f"{_safe_text(chunk)}"
+                    )
+                    rows.append(
+                        [
+                            Paragraph(
+                                f'<font color="{_hex(fg)}"><b>{status_label}</b></font>',
+                                styles["badge"],
+                            ),
+                            Paragraph(id_html, styles["small"]),
+                            Paragraph(answer_html, styles["small"]),
+                        ]
+                    )
+                else:
+                    rows.append(
+                        [
+                            Paragraph(
+                                f'<font color="{_hex(_MUTED)}">cont.</font>',
+                                styles["badge"],
+                            ),
+                            Paragraph(
+                                f'<font color="{_hex(_MUTED)}">{_safe_text(item.decision_id)}</font>',
+                                styles["small"],
+                            ),
+                            Paragraph(_safe_text(chunk), styles["small"]),
+                        ]
+                    )
+                row_idx += 1
+
+        _append_section_with_table(
+            story,
+            "Client Clarification Responses",
+            rows,
+            [21 * mm, 33 * mm, _CONTENT_WIDTH - 54 * mm],
+            _table_base_style,
+            clr_overrides,
+            styles,
+            intro=clarification_intro,
+        )
+
+    # 11. Disclaimer box
     story.append(Spacer(1, 10))
     disclaimer = Table(
         [[Paragraph(_safe_text(payload.analysis_note), styles["small"])]],

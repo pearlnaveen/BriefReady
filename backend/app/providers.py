@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
-from typing import Any, Callable, Protocol
+import time
+from typing import Any, Callable, Iterator, Protocol
 
 import httpx
 
@@ -27,6 +30,46 @@ _SCHEMA_REJECT_HINTS = (
     "schema",
     "strict",
 )
+
+
+MIN_CALL_BUDGET_SECONDS = 0.05
+DEADLINE_EXCEEDED_MESSAGE = (
+    "The analysis request exceeded the total time budget. Please retry."
+)
+_ANALYSIS_DEADLINE: ContextVar[float | None] = ContextVar(
+    "briefready_analysis_deadline", default=None
+)
+
+
+def get_remaining_deadline_seconds() -> float | None:
+    """Return remaining seconds on the active analysis deadline, or None if unset."""
+    deadline = _ANALYSIS_DEADLINE.get()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def effective_call_timeout(configured_timeout: float) -> float:
+    """
+    Clamp a single provider HTTP call timeout to the remaining shared analysis
+    budget, refusing to start a new call once insufficient time remains.
+    """
+    remaining = get_remaining_deadline_seconds()
+    if remaining is None:
+        return configured_timeout
+    if remaining < MIN_CALL_BUDGET_SECONDS:
+        raise ProviderFailure(DEADLINE_EXCEEDED_MESSAGE)
+    return min(configured_timeout, remaining)
+
+
+@contextmanager
+def analysis_deadline(timeout_seconds: float) -> Iterator[None]:
+    """Scope a shared monotonic deadline across retries and second-pass review."""
+    token = _ANALYSIS_DEADLINE.set(time.monotonic() + max(0.0, timeout_seconds))
+    try:
+        yield
+    finally:
+        _ANALYSIS_DEADLINE.reset(token)
 
 
 class ProviderNotConfigured(Exception):
@@ -70,7 +113,13 @@ def _parse_json_object(content: Any, provider_label: str) -> dict[str, Any]:
     try:
         data = json.loads(content)
     except json.JSONDecodeError as exc:
-        logger.warning("Invalid JSON from %s: %s", provider_label, content[:500])
+        logger.warning(
+            "Invalid JSON from %s (length=%s, line=%s, col=%s).",
+            provider_label,
+            len(content),
+            exc.lineno,
+            exc.colno,
+        )
         raise ProviderFailure(f"{provider_label} generated invalid JSON.") from exc
 
     if not isinstance(data, dict):
@@ -221,8 +270,9 @@ class GroqProvider:
         headers: dict[str, str],
         payload: dict[str, Any],
     ) -> httpx.Response:
+        call_timeout = effective_call_timeout(self.timeout)
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=call_timeout) as client:
                 return client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise ProviderFailure(
@@ -246,6 +296,8 @@ class GroqProvider:
                 "Groq API rate limit exceeded. Please wait a moment and retry."
             )
         err_msg = _extract_error_message_safe(response)
+        if self.api_key and self.api_key in err_msg:
+            err_msg = err_msg.replace(self.api_key, "[REDACTED]")
         logger.error("Groq API returned HTTP %s: %s", status, err_msg)
         if status >= 500:
             raise ProviderFailure(

@@ -1,12 +1,15 @@
 import type { AnalysisResponse, ExportPdfRequest } from "./types";
 
+const VITE_API_BASE = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL;
+
 export const API_BASE = (
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:8000"
+  VITE_API_BASE || "http://localhost:8000"
 ).replace(/\/$/, "");
 
 export const MIN_REQUEST_CHARS = 12;
 export const MAX_REQUEST_CHARS = 12000;
-// Backend allows up to 2 Ollama attempts (2 x 120s = 240s) inside Cloud Run's 300s limit.
+// Backend enforces a configurable total deadline (ANALYSIS_TIMEOUT_SECONDS, default 240s)
+// inside this 260s window so error responses have headroom to propagate cleanly.
 const ANALYZE_TIMEOUT_MS = 260_000;
 // Render Free cold starts can take 30-60+ seconds to wake from sleep.
 export const HEALTH_TIMEOUT_MS = 90_000;
@@ -137,7 +140,7 @@ export async function analyseRequest(
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       throw new Error(
-        "The analysis request timed out. Ensure Ollama is running and try again."
+        "The analysis request timed out. Please retry in a moment."
       );
     }
     if (err instanceof TypeError) {

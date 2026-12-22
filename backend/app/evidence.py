@@ -19,6 +19,151 @@ _CLAUSE_SPLIT = re.compile(
     re.IGNORECASE,
 )
 
+# Linguistic markers used to distinguish independent action/subject clauses from
+# coordinated noun phrases (e.g., "with an About page and a Projects gallery").
+_FINITE_AUX_VERBS = frozenset(
+    {
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "must",
+        "is",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "do",
+        "does",
+        "did",
+    }
+)
+_DETERMINER_STARTS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "my",
+        "our",
+        "your",
+        "its",
+        "their",
+        "his",
+        "her",
+        "this",
+        "that",
+        "these",
+        "those",
+        "some",
+        "any",
+        "each",
+        "every",
+        "all",
+        "both",
+        "multiple",
+        "various",
+        "other",
+        "another",
+        "new",
+        "custom",
+    }
+)
+_IMPERATIVE_ACTION_VERBS = frozenset(
+    {
+        "accept",
+        "add",
+        "allow",
+        "archive",
+        "assign",
+        "authenticate",
+        "automate",
+        "build",
+        "calculate",
+        "cancel",
+        "capture",
+        "check",
+        "collect",
+        "configure",
+        "connect",
+        "create",
+        "delete",
+        "deliver",
+        "deploy",
+        "display",
+        "download",
+        "edit",
+        "enable",
+        "enforce",
+        "ensure",
+        "export",
+        "fetch",
+        "filter",
+        "generate",
+        "handle",
+        "host",
+        "import",
+        "include",
+        "integrate",
+        "invite",
+        "keep",
+        "launch",
+        "let",
+        "list",
+        "log",
+        "maintain",
+        "make",
+        "manage",
+        "notify",
+        "offer",
+        "optimize",
+        "organize",
+        "post",
+        "print",
+        "process",
+        "provide",
+        "publish",
+        "receive",
+        "record",
+        "remove",
+        "render",
+        "report",
+        "require",
+        "reset",
+        "restrict",
+        "review",
+        "run",
+        "save",
+        "schedule",
+        "search",
+        "send",
+        "set",
+        "share",
+        "show",
+        "sign",
+        "sort",
+        "store",
+        "submit",
+        "support",
+        "sync",
+        "track",
+        "trigger",
+        "update",
+        "upload",
+        "use",
+        "validate",
+        "verify",
+        "view",
+        "write",
+    }
+)
+_SUBORDINATING_CLAUSE_BREAK = re.compile(r"^\s*(?:;|,\s+(?:while|where)\b)", re.IGNORECASE)
+
 # Common subjective / underspecified terms worth surfacing for contextual LLM review.
 _AMBIGUOUS_TERMS = (
     "as soon as possible",
@@ -79,26 +224,90 @@ def _trim_span(source: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _split_clauses(source: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Split a long compound sentence into actionable clauses when both sides have substance."""
-    segment = source[start:end]
-    if len(segment.split()) < 10:
-        return [(start, end)]
+def _tokenize_words(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text.lower())
 
+
+def _is_independent_clause(right_text: str, is_comma_list_tail: bool) -> bool:
+    """
+    Conservatively determine whether the text following a coordinating
+    conjunction expresses an independent action/subject clause rather than a
+    coordinated noun phrase (e.g., "a Projects gallery", "user management").
+    """
+    words = _tokenize_words(right_text)
+    if len(words) < 3:
+        return False
+
+    # A finite modal/auxiliary/copula verb signals a full independent clause
+    # (e.g., "clinics can manage schedules", "admins should receive alerts").
+    if any(word in _FINITE_AUX_VERBS for word in words):
+        return True
+
+    # Comma-separated list tails without a finite verb belong to the same NP list
+    # (e.g., "billing, analytics, reporting, and user management").
+    if is_comma_list_tail:
+        return False
+
+    first = words[0]
+    if first in _DETERMINER_STARTS:
+        return False
+
+    # Imperative/base verb coordination (e.g., "search their contents",
+    # "add payment processing").
+    if first in _IMPERATIVE_ACTION_VERBS:
+        return True
+
+    return False
+
+
+def _split_clauses(source: str, start: int, end: int) -> list[tuple[int, int]]:
+    """
+    Split a compound sentence into independent actionable clauses while
+    preserving coordinated noun phrases and exact character offsets.
+    """
+    segment = source[start:end]
     parts: list[tuple[int, int]] = []
     cursor = start
 
     for match in _CLAUSE_SPLIT.finditer(segment):
+        token = match.group(0)
         left_start, left_end = _trim_span(source, cursor, start + match.start())
-        right_start, _ = _trim_span(source, start + match.end(), end)
+        right_start, right_end = _trim_span(source, start + match.end(), end)
+        if left_end <= left_start or right_end <= right_start:
+            continue
 
-        if left_end > left_start and len(source[left_start:left_end].split()) >= 3:
-            parts.append((left_start, left_end))
-            cursor = right_start
+        left_text = source[left_start:left_end]
+        right_text = source[right_start:right_end]
+        left_words = _tokenize_words(left_text)
+
+        if _SUBORDINATING_CLAUSE_BREAK.match(token):
+            if len(left_words) >= 3:
+                parts.append((left_start, left_end))
+                cursor = right_start
+            continue
+
+        # Look only up to the next clause delimiter for judging the current right clause.
+        next_match = _CLAUSE_SPLIT.search(source, right_start, end)
+        next_end = right_start + (next_match.start() - right_start) if next_match else end
+        clause_right_text = source[right_start:next_end]
+        is_comma_list_tail = token.lstrip().startswith(",") and "," in left_text
+
+        if not _is_independent_clause(clause_right_text, is_comma_list_tail):
+            continue
+
+        # Allow 2-word imperative left clauses when paired with an independent
+        # imperative right clause (e.g., "Include authentication and add payment processing").
+        left_starts_imperative = bool(left_words) and left_words[0] in _IMPERATIVE_ACTION_VERBS
+        min_left_words = 2 if left_starts_imperative else 3
+        if len(left_words) < min_left_words:
+            continue
+
+        parts.append((left_start, left_end))
+        cursor = right_start
 
     tail_start, tail_end = _trim_span(source, cursor, end)
     if tail_end > tail_start:
-        if parts and len(source[tail_start:tail_end].split()) < 3:
+        if parts and len(_tokenize_words(source[tail_start:tail_end])) < 3:
             prev_start, _ = parts[-1]
             parts[-1] = (prev_start, tail_end)
         else:

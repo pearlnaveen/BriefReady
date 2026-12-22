@@ -9,6 +9,7 @@ import {
   Download,
   FileDown,
   FileText,
+  GitCompare,
   HelpCircle,
   LoaderCircle,
   MessageSquareText,
@@ -25,6 +26,28 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { BriefReadyLogo } from "./components/BriefReadyLogo";
+import { BriefComparisonWorkspace } from "./components/BriefComparisonWorkspace";
+import { ClarificationWorkspace } from "./components/ClarificationWorkspace";
+import { ReadinessPanel } from "./components/ReadinessPanel";
+import {
+  cloneBriefDraft,
+  compareBriefDrafts,
+  createImmutableBriefSnapshot,
+} from "./briefDiff";
+import {
+  buildDecisionItems,
+  clearClarificationAnswer,
+  computeAnalysisKey,
+  getClarificationCounts,
+  loadClarificationsForAnalysis,
+  reopenClarificationDecision,
+  resolveClarificationDecision,
+  saveClarificationAnswer,
+  saveClarificationsForAnalysis,
+  type ClarificationMutationResult,
+  type ClarificationRecords,
+} from "./clarifications";
+import { evaluateProjectReadiness } from "./readiness";
 import {
   MAX_REQUEST_CHARS,
   MIN_REQUEST_CHARS,
@@ -39,7 +62,9 @@ import {
 } from "./healthMonitor";
 import {
   findQuestionContext,
+  formatChecklistCompletion,
   formatChecklistMarkdown,
+  formatChecklistSpecStatus,
   formatFullBriefMarkdown,
   formatQuestionsMarkdown,
   isBriefModified,
@@ -118,7 +143,13 @@ function downloadMarkdownFile(projectTitle: string, content: string) {
   window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
 }
 
-type Tab = "analysis" | "brief" | "checklist" | "questions";
+type Tab =
+  | "analysis"
+  | "clarifications"
+  | "brief"
+  | "compare"
+  | "checklist"
+  | "questions";
 type StatusFilter = "all" | Status;
 
 const EMPTY_BRIEF: BriefDraft = {
@@ -130,17 +161,6 @@ const EMPTY_BRIEF: BriefDraft = {
   assumptions: [],
 };
 
-function cloneBrief(source: BriefDraft): BriefDraft {
-  return {
-    project_title: source.project_title,
-    objective: source.objective,
-    scope_summary: source.scope_summary,
-    confirmed_scope: [...source.confirmed_scope],
-    unresolved_fields: [...source.unresolved_fields],
-    assumptions: [...source.assumptions],
-  };
-}
-
 function Pill({ status }: { status: Status }) {
   return <span className={`pill ${status}`}>{status}</span>;
 }
@@ -148,6 +168,7 @@ function Pill({ status }: { status: Status }) {
 export default function App() {
   const [request, setRequest] = useState("");
   const [result, setResult] = useState<AnalysisResponse | null>(null);
+  const [analysisVersion, setAnalysisVersion] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<Tab>("analysis");
@@ -180,19 +201,35 @@ export default function App() {
     }, 2000);
   };
 
+  const [originalBriefSnapshot, setOriginalBriefSnapshot] =
+    useState<Readonly<BriefDraft> | null>(null);
   const [brief, setBrief] = useState<BriefDraft>(EMPTY_BRIEF);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
   const [completedIds, setCompletedIds] = useState<Record<string, boolean>>({});
   const [questions, setQuestions] = useState<ClientQuestion[]>([]);
+  const [clarificationRecords, setClarificationRecords] =
+    useState<ClarificationRecords>({});
 
   const inFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const healthCoordinatorRef = useRef<HealthCheckCoordinator | null>(null);
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      if (scrollTimerRef.current !== null) {
+        window.clearTimeout(scrollTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
       }
     };
   }, []);
@@ -235,8 +272,38 @@ export default function App() {
   );
 
   const briefEdited = useMemo(
-    () => (result ? isBriefModified(brief, result.brief) : false),
-    [brief, result]
+    () =>
+      originalBriefSnapshot
+        ? isBriefModified(brief, originalBriefSnapshot)
+        : result
+        ? isBriefModified(brief, result.brief)
+        : false,
+    [brief, originalBriefSnapshot, result]
+  );
+
+  const briefComparison = useMemo(
+    () => compareBriefDrafts(originalBriefSnapshot, brief),
+    [originalBriefSnapshot, brief]
+  );
+
+  const analysisKey = useMemo(
+    () => (result ? computeAnalysisKey(result.original_request) : ""),
+    [result]
+  );
+
+  const decisionItems = useMemo(
+    () => buildDecisionItems(result, clarificationRecords),
+    [result, clarificationRecords]
+  );
+
+  const clarificationCounts = useMemo(
+    () => getClarificationCounts(decisionItems),
+    [decisionItems]
+  );
+
+  const readiness = useMemo(
+    () => evaluateProjectReadiness(result, clarificationRecords),
+    [result, clarificationRecords]
   );
 
   const trimmedLength = request.trim().length;
@@ -272,17 +339,27 @@ export default function App() {
     try {
       const data = await analyseRequest(trimmed);
       healthCoordinatorRef.current?.markOnline();
+      const snapshot = createImmutableBriefSnapshot(data.brief);
       setResult(data);
-      setBrief(cloneBrief(data.brief));
+      setAnalysisVersion((v) => v + 1);
+      setOriginalBriefSnapshot(snapshot);
+      setBrief(cloneBriefDraft(snapshot));
       setChecklist(data.deliverables_checklist.map((item) => ({ ...item })));
       setCompletedIds({});
       setQuestions(data.client_questions.map((q) => ({ ...q })));
+      setClarificationRecords(
+        loadClarificationsForAnalysis(computeAnalysisKey(data.original_request))
+      );
       setStatusFilter("all");
       setTab("analysis");
-      window.setTimeout(() => {
+      if (scrollTimerRef.current !== null) {
+        window.clearTimeout(scrollTimerRef.current);
+      }
+      scrollTimerRef.current = window.setTimeout(() => {
         document
           .getElementById("results")
           ?.scrollIntoView({ behavior: "smooth" });
+        scrollTimerRef.current = null;
       }, 60);
     } catch (err) {
       setError(
@@ -299,7 +376,13 @@ export default function App() {
       await navigator.clipboard.writeText(text);
       setCopied(label);
       showToast("Copied to clipboard");
-      window.setTimeout(() => setCopied(""), 1800);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopied("");
+        copiedTimerRef.current = null;
+      }, 1800);
     } catch {
       setError(
         "Clipboard permission was blocked. Select and copy the text manually."
@@ -349,6 +432,24 @@ export default function App() {
         .filter((item) => Boolean(completedIds[item.id]))
         .map((item) => item.id);
 
+      const clarificationResponses = decisionItems
+        .filter(
+          (item) =>
+            item.record.answer.trim().length > 0 ||
+            item.record.status === "resolved"
+        )
+        .map((item) => ({
+          decision_id: item.decisionId,
+          question: item.suggestedQuestion,
+          answer: item.record.answer,
+          status:
+            item.record.status === "resolved" &&
+            item.record.answer.trim().length > 0
+              ? ("resolved" as const)
+              : ("pending" as const),
+          updated_at: item.record.updatedAt || null,
+        }));
+
       await downloadBriefPdf({
         original_request: result.original_request,
         brief,
@@ -358,6 +459,8 @@ export default function App() {
         deliverables_checklist: checklist,
         completed_checklist_ids: completedChecklistIds,
         client_questions: questions,
+        acceptance_criteria: result.acceptance_criteria ?? [],
+        clarification_responses: clarificationResponses,
         analysis_note: result.analysis_note,
         edited: briefEdited,
       });
@@ -373,15 +476,91 @@ export default function App() {
   }
 
   function resetBriefToAiDraft() {
-    if (!result) return;
-    setBrief(cloneBrief(result.brief));
+    const source = originalBriefSnapshot ?? result?.brief;
+    if (!source) return;
+    setBrief(cloneBriefDraft(source));
+    showToast("Brief reset to original AI draft");
+  }
+
+  function handleSaveClarificationAnswer(
+    decisionId: string,
+    question: string,
+    answer: string
+  ): ClarificationMutationResult {
+    const res = saveClarificationAnswer(
+      clarificationRecords,
+      decisionId,
+      question,
+      answer
+    );
+    if (res.ok) {
+      setClarificationRecords(res.records);
+      if (analysisKey) {
+        saveClarificationsForAnalysis(analysisKey, res.records);
+      }
+      showToast("Client answer saved");
+    }
+    return res;
+  }
+
+  function handleResolveClarification(
+    decisionId: string,
+    question: string,
+    answer: string
+  ): ClarificationMutationResult {
+    const res = resolveClarificationDecision(
+      clarificationRecords,
+      decisionId,
+      question,
+      answer
+    );
+    if (res.ok) {
+      setClarificationRecords(res.records);
+      if (analysisKey) {
+        saveClarificationsForAnalysis(analysisKey, res.records);
+      }
+      showToast("Decision marked resolved");
+    }
+    return res;
+  }
+
+  function handleReopenClarification(decisionId: string, question: string) {
+    const next = reopenClarificationDecision(
+      clarificationRecords,
+      decisionId,
+      question
+    );
+    setClarificationRecords(next);
+    if (analysisKey) {
+      saveClarificationsForAnalysis(analysisKey, next);
+    }
+    showToast("Decision reopened");
+  }
+
+  function handleClearClarificationAnswer(
+    decisionId: string,
+    question: string
+  ) {
+    const next = clearClarificationAnswer(
+      clarificationRecords,
+      decisionId,
+      question
+    );
+    setClarificationRecords(next);
+    if (analysisKey) {
+      saveClarificationsForAnalysis(analysisKey, next);
+    }
+    showToast("Client answer cleared");
   }
 
   function resetWorkspace() {
     setResult(null);
+    setOriginalBriefSnapshot(null);
+    setBrief(cloneBriefDraft(EMPTY_BRIEF));
     setError("");
     setHighlightedReqId(null);
     setActiveQuote(null);
+    setClarificationRecords({});
     setStatusFilter("all");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -390,12 +569,22 @@ export default function App() {
     setTab("analysis");
     setStatusFilter("all");
     setHighlightedReqId(reqId);
-    window.setTimeout(() => {
+    if (scrollTimerRef.current !== null) {
+      window.clearTimeout(scrollTimerRef.current);
+    }
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    scrollTimerRef.current = window.setTimeout(() => {
       document
         .getElementById(`req-${reqId}`)
         ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      scrollTimerRef.current = null;
     }, 60);
-    window.setTimeout(() => setHighlightedReqId(null), 2400);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedReqId(null);
+      highlightTimerRef.current = null;
+    }, 2400);
   }
 
   const getFullBrief = () =>
@@ -406,13 +595,16 @@ export default function App() {
           completedIds,
           questions,
           result,
-          briefEdited
+          briefEdited,
+          decisionItems
         )
       : "";
 
   const tabs: Array<[Tab, string, LucideIcon]> = [
     ["analysis", "Requirement review", ShieldCheck],
+    ["clarifications", "Clarifications", HelpCircle],
     ["brief", "Draft brief", FileText],
+    ["compare", "Compare changes", GitCompare],
     ["checklist", "Deliverables", ClipboardList],
     ["questions", "Client questions", MessageSquareText],
   ];
@@ -650,6 +842,12 @@ export default function App() {
           </aside>
         </section>
 
+        {loading && !result && (
+          <section className="results" aria-label="Analysis in progress">
+            <ReadinessPanel readiness={readiness} loading />
+          </section>
+        )}
+
         {result && (
           <section id="results" className="results">
             <div className="result-title">
@@ -669,6 +867,14 @@ export default function App() {
                 <RotateCcw size={14} /> New request
               </button>
             </div>
+
+            <ReadinessPanel
+              key={analysisVersion}
+              readiness={readiness}
+              loading={loading}
+              onJumpToRequirement={jumpToRequirement}
+              onOpenClarifications={() => setTab("clarifications")}
+            />
 
             <div className="summary">
               <div>
@@ -712,6 +918,16 @@ export default function App() {
                 >
                   <Icon size={15} />
                   {label}
+                  {id === "clarifications" && (
+                    <i>
+                      {clarificationCounts.total > 0
+                        ? `${clarificationCounts.resolved}/${clarificationCounts.total}`
+                        : 0}
+                    </i>
+                  )}
+                  {id === "compare" && (
+                    <i>{briefComparison.summary.changedSections}</i>
+                  )}
                   {id === "checklist" && <i>{checklist.length}</i>}
                   {id === "questions" && <i>{questions.length}</i>}
                 </button>
@@ -828,23 +1044,49 @@ export default function App() {
                   </section>
 
                   <section className="side-card">
-                    <h3>
-                      <HelpCircle size={16} /> Decisions still missing (
-                      {result.unresolved_decisions.length})
-                    </h3>
-                    {result.unresolved_decisions.length ? (
-                      result.unresolved_decisions.map((dec, idx) => (
-                        <div className="side-item" key={`${dec.decision}-${idx}`}>
-                          <div className="side-item-head">
-                            <b>{dec.decision}</b>
-                            <span className={`priority ${dec.priority}`}>
-                              {dec.priority}
-                            </span>
+                    <div className="side-card-head-row">
+                      <h3>
+                        <HelpCircle size={16} /> Decisions still missing (
+                        {clarificationCounts.pending})
+                      </h3>
+                      {decisionItems.length > 0 && (
+                        <button
+                          type="button"
+                          className="trace-link"
+                          onClick={() => setTab("clarifications")}
+                        >
+                          Resolve
+                        </button>
+                      )}
+                    </div>
+                    {decisionItems.length ? (
+                      decisionItems.map((dec) => {
+                        const isResolved = dec.record.status === "resolved";
+                        return (
+                          <div className="side-item" key={dec.decisionId}>
+                            <div className="side-item-head">
+                              <b>{dec.decision}</b>
+                              <span
+                                className={
+                                  isResolved
+                                    ? "clarification-status resolved"
+                                    : `priority ${dec.priority}`
+                                }
+                              >
+                                {isResolved ? "Resolved" : dec.priority}
+                              </span>
+                            </div>
+                            <p>{dec.whyItMatters}</p>
+                            {isResolved ? (
+                              <small className="side-resolved-note">
+                                Client answer: {dec.record.answer}
+                              </small>
+                            ) : (
+                              <small>Ask: {dec.suggestedQuestion}</small>
+                            )}
                           </div>
-                          <p>{dec.why_it_matters}</p>
-                          <small>Ask: {dec.suggested_question}</small>
-                        </div>
-                      ))
+                        );
+                      })
                     ) : (
                       <p className="sub">
                         No additional unresolved decisions were identified.
@@ -853,6 +1095,17 @@ export default function App() {
                   </section>
                 </div>
               </div>
+            )}
+
+            {tab === "clarifications" && (
+              <ClarificationWorkspace
+                key={analysisVersion}
+                items={decisionItems}
+                onSaveAnswer={handleSaveClarificationAnswer}
+                onResolve={handleResolveClarification}
+                onReopen={handleReopenClarification}
+                onClearAnswer={handleClearClarificationAnswer}
+              />
             )}
 
             {tab === "brief" && (
@@ -884,6 +1137,13 @@ export default function App() {
                     )}
                     <button
                       type="button"
+                      className="secondary"
+                      onClick={handleDownloadMarkdown}
+                    >
+                      <FileDown size={14} /> Download .md
+                    </button>
+                    <button
+                      type="button"
                       className="copy"
                       disabled={downloadingPdf}
                       onClick={() => void handleDownloadPdf()}
@@ -905,7 +1165,7 @@ export default function App() {
                       ) : (
                         <Copy size={14} />
                       )}{" "}
-                      {copied === "brief" ? "Copied" : "Copy full brief"}
+                      {copied === "brief" ? "Copied" : "Copy complete brief"}
                     </button>
                   </div>
                 </div>
@@ -1080,7 +1340,94 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                {(result.acceptance_criteria?.length ?? 0) > 0 && (() => {
+                  const explicitCriteria = (
+                    result.acceptance_criteria ?? []
+                  ).filter((ac) => ac.basis === "explicit");
+                  const suggestedCriteria = (
+                    result.acceptance_criteria ?? []
+                  ).filter((ac) => ac.basis === "suggested");
+
+                  return (
+                    <section
+                      className="ac-block"
+                      aria-label="Acceptance criteria"
+                    >
+                      <div className="ac-header">
+                        <h4>Acceptance criteria</h4>
+                        <p>
+                          Explicit evidence-supported criteria are kept strictly
+                          separate from suggested proposals requiring client
+                          confirmation. Suggestions do not affect project
+                          readiness or confirmed scope.
+                        </p>
+                      </div>
+
+                      {explicitCriteria.length > 0 && (
+                        <div className="ac-group">
+                          <h5>Evidence-supported criteria</h5>
+                          {explicitCriteria.map((ac) => (
+                            <article className="ac-card explicit" key={ac.id}>
+                              <div className="ac-meta">
+                                <span className="req-id">{ac.id}</span>
+                                <span className="ac-badge explicit">
+                                  Explicitly supported
+                                </span>
+                                {ac.source_requirement_id && (
+                                  <button
+                                    type="button"
+                                    className="trace-link"
+                                    onClick={() =>
+                                      jumpToRequirement(
+                                        ac.source_requirement_id!
+                                      )
+                                    }
+                                  >
+                                    Source: {ac.source_requirement_id}
+                                  </button>
+                                )}
+                              </div>
+                              <p className="ac-text">{ac.criterion}</p>
+                              {ac.evidence_quote && (
+                                <blockquote className="ac-quote">
+                                  <Quote size={12} aria-hidden="true" /> “
+                                  {ac.evidence_quote}”
+                                </blockquote>
+                              )}
+                            </article>
+                          ))}
+                        </div>
+                      )}
+
+                      {suggestedCriteria.length > 0 && (
+                        <div className="ac-group">
+                          <h5>Suggested criteria</h5>
+                          {suggestedCriteria.map((ac) => (
+                            <article className="ac-card suggested" key={ac.id}>
+                              <div className="ac-meta">
+                                <span className="req-id">{ac.id}</span>
+                                <span className="ac-badge suggested">
+                                  Suggested — requires client confirmation
+                                </span>
+                              </div>
+                              <p className="ac-text">{ac.criterion}</p>
+                            </article>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })()}
               </section>
+            )}
+
+            {tab === "compare" && (
+              <BriefComparisonWorkspace
+                key={analysisVersion}
+                comparison={briefComparison}
+                onResetToOriginal={resetBriefToAiDraft}
+              />
             )}
 
             {tab === "checklist" && (
@@ -1091,6 +1438,13 @@ export default function App() {
                     <p>
                       {completedCount} of {checklist.length} completed · Export
                       uses standard Markdown <code>[x]</code> / <code>[ ]</code>
+                    </p>
+                    <p className="status-legend" role="note">
+                      Requirement status indicates how clearly the client
+                      specified the scope. Checklist progress indicates whether
+                      the deliverable has been completed. Project readiness
+                      indicates whether enough information is available to
+                      proceed confidently.
                     </p>
                   </div>
                   <div className="head-actions">
@@ -1135,6 +1489,11 @@ export default function App() {
                 {checklist.length ? (
                   checklist.map((item, idx) => {
                     const isDone = Boolean(completedIds[item.id]);
+                    const specLabel = formatChecklistSpecStatus(item.status);
+                    const progressLabel = formatChecklistCompletion(
+                      completedIds,
+                      item.id
+                    );
                     return (
                       <div
                         className={`check-row ${isDone ? "done" : ""}`}
@@ -1155,9 +1514,14 @@ export default function App() {
                           <div className="check-meta">
                             <span className="req-id">{item.id}</span>
                             <span className={`check-status ${item.status}`}>
-                              {item.status === "ready"
-                                ? "Ready (confirmed)"
-                                : "To confirm"}
+                              {specLabel}
+                            </span>
+                            <span
+                              className={`check-progress ${
+                                isDone ? "completed" : "not_started"
+                              }`}
+                            >
+                              {progressLabel}
                             </span>
                             {item.source_requirement_id && (
                               <button

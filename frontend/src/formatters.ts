@@ -1,9 +1,11 @@
 import type {
+  AcceptanceCriterion,
   AnalysisResponse,
   BriefDraft,
   ChecklistItem,
   ClientQuestion,
 } from "./types";
+import type { ClarificationDecisionItem } from "./clarifications";
 
 function normalizeText(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
@@ -57,10 +59,10 @@ export function findQuestionContext(
 }
 
 export function isBriefModified(
-  current: BriefDraft,
-  original: BriefDraft
+  current: Readonly<BriefDraft>,
+  original: Readonly<BriefDraft>
 ): boolean {
-  const arraysEqual = (a: string[], b: string[]) =>
+  const arraysEqual = (a: readonly string[], b: readonly string[]) =>
     a.length === b.length && a.every((val, i) => val === b[i]);
 
   return (
@@ -74,23 +76,49 @@ export function isBriefModified(
 }
 
 /**
- * Format checklist items using standard Markdown `[x]` / `[ ]` syntax.
+ * Human-readable specification clarity label for a checklist item.
+ * Keeps underlying wire enum values ("ready" | "to_confirm") backward-compatible.
+ */
+export function formatChecklistSpecStatus(
+  status: ChecklistItem["status"]
+): "Confirmed scope" | "Needs confirmation" {
+  return status === "ready" ? "Confirmed scope" : "Needs confirmation";
+}
+
+/**
+ * Human-readable deliverable completion label independent of requirement clarity.
+ * Returns "Status unavailable" when completion state is not supplied.
+ */
+export function formatChecklistCompletion(
+  completedIds: Record<string, boolean> | null | undefined,
+  itemId: string
+): "Completed" | "Not started" | "Status unavailable" {
+  if (!completedIds) {
+    return "Status unavailable";
+  }
+  return completedIds[itemId] ? "Completed" : "Not started";
+}
+
+/**
+ * Format checklist items using standard Markdown `[x]` / `[ ]` syntax with
+ * clearly separated specification status and completion progress labels.
  */
 export function formatChecklistMarkdown(
   checklist: ChecklistItem[],
-  completedIds: Record<string, boolean>
+  completedIds?: Record<string, boolean> | null
 ): string {
   if (!checklist.length) {
     return "- (No deliverables generated)";
   }
   return checklist
     .map((item) => {
-      const box = completedIds[item.id] ? "x" : " ";
-      const statusTag = item.status === "to_confirm" ? " (To confirm)" : "";
+      const box = completedIds?.[item.id] ? "x" : " ";
+      const specLabel = formatChecklistSpecStatus(item.status);
+      const completionLabel = formatChecklistCompletion(completedIds, item.id);
       const ref = item.source_requirement_id
         ? ` [${item.source_requirement_id}]`
         : "";
-      return `- [${box}] ${item.item}${statusTag}${ref} — ${item.detail}`;
+      return `- [${box}] ${item.item}${ref} (${specLabel} · ${completionLabel}) — ${item.detail}`;
     })
     .join("\n");
 }
@@ -111,14 +139,92 @@ export function formatQuestionsMarkdown(
     .join("\n\n");
 }
 
+export function formatClarificationsMarkdown(
+  clarifications: ClarificationDecisionItem[]
+): string {
+  if (!clarifications.length) {
+    return "No unresolved decisions recorded.";
+  }
+  return clarifications
+    .map((item) => {
+      const statusTag =
+        item.record.status === "resolved" ? "RESOLVED" : "PENDING";
+      const answerText = item.record.answer.trim()
+        ? item.record.answer.trim()
+        : "_No client answer recorded yet._";
+      const updated = item.record.updatedAt
+        ? `\n  - Updated: ${item.record.updatedAt}`
+        : "";
+      return `- **[${statusTag}]** ${item.suggestedQuestion} (\`${item.decisionId}\`)\n  - Decision: ${item.decision}\n  - Client answer: ${answerText}${updated}`;
+    })
+    .join("\n\n");
+}
+
+export function formatAcceptanceCriteriaMarkdown(
+  criteria?: AcceptanceCriterion[] | null
+): string[] {
+  if (!criteria || !criteria.length) {
+    return [];
+  }
+
+  const explicit = criteria.filter((item) => item.basis === "explicit");
+  const suggested = criteria.filter((item) => item.basis === "suggested");
+  const lines: string[] = [];
+
+  if (explicit.length) {
+    lines.push("", "## Evidence-Supported Acceptance Criteria");
+    for (const item of explicit) {
+      const ref = item.source_requirement_id
+        ? ` [${item.source_requirement_id}]`
+        : "";
+      const quote = item.evidence_quote
+        ? `\n  - Evidence: "${item.evidence_quote}"`
+        : "";
+      lines.push(
+        `- **${item.id}**${ref} (Explicitly supported): ${item.criterion}${quote}`
+      );
+    }
+  }
+
+  if (suggested.length) {
+    lines.push(
+      "",
+      "## Suggested Acceptance Criteria (Requires Client Confirmation)",
+      "_Proposals only — these items are not approved commitments or confirmed scope._",
+      ""
+    );
+    for (const item of suggested) {
+      lines.push(
+        `- **${item.id}** (Suggested — requires client confirmation): ${item.criterion}`
+      );
+    }
+  }
+
+  return lines;
+}
+
 export function formatFullBriefMarkdown(
   brief: BriefDraft,
   checklist: ChecklistItem[],
   completedIds: Record<string, boolean>,
   questions: ClientQuestion[],
   result: AnalysisResponse,
-  edited: boolean
+  edited: boolean,
+  clarifications: ClarificationDecisionItem[] = []
 ): string {
+  const acceptanceCriteriaLines = formatAcceptanceCriteriaMarkdown(
+    result.acceptance_criteria
+  );
+  const clarificationSection = clarifications.length
+    ? [
+        "",
+        "## Client Clarification Responses",
+        "_Client-provided answers are recorded separately and do not modify original AI-generated requirements or evidence quotes._",
+        "",
+        formatClarificationsMarkdown(clarifications),
+      ]
+    : [];
+
   const sections: string[] = [
     `# Project Brief: ${brief.project_title || "Untitled Project"}`,
     edited
@@ -148,9 +254,11 @@ export function formatFullBriefMarkdown(
     "",
     "## Deliverables Checklist",
     formatChecklistMarkdown(checklist, completedIds),
+    ...acceptanceCriteriaLines,
     "",
     "## Client Questions",
     formatQuestionsMarkdown(questions, result),
+    ...clarificationSection,
     "",
     "## Original Request (Preserved)",
     result.original_request,
