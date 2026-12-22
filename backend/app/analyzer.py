@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import re
@@ -13,7 +14,13 @@ from .evidence import (
     extract_evidence_spans,
     verify_evidence_span,
 )
-from .prompts import SYSTEM_INSTRUCTIONS, build_classification_prompt
+from .prompts import (
+    DECISION_REVIEW_SYSTEM_INSTRUCTIONS,
+    PROMPT_VERSION,
+    SYSTEM_INSTRUCTIONS,
+    build_classification_prompt,
+    build_decision_review_prompt,
+)
 from .providers import (
     LLMProvider,
     ProviderFailure,
@@ -22,15 +29,18 @@ from .providers import (
 )
 from .schemas import (
     ALLOWED_CATEGORIES,
+    SCHEMA_VERSION,
     AmbiguityFlag,
     AnalysisResponse,
     BriefDraft,
     ChecklistItem,
     ClientQuestion,
     LLMClassificationOutput,
+    LLMDecisionReviewOutput,
     Priority,
     Requirement,
     UnresolvedDecision,
+    build_decision_review_schema,
     build_ollama_response_schema,
 )
 
@@ -297,127 +307,116 @@ def format_scope_summary(confirmed_scope: list[str]) -> str:
     return " ".join(parts)
 
 
-# Conservative, product-relevant missing decisions applied ONLY when the LLM
-# returned zero missing requirements and zero unresolved decisions.
-# Never added to confirmed_scope or deliverables_checklist.
-_DECISION_RULES: tuple[dict[str, Any], ...] = (
-    {
-        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
-        "skip_if_source": re.compile(
-            r"\b(?:audience|recruiters?|employers?|hiring|target users?)\b",
-            re.IGNORECASE,
-        ),
-        "skip_if_covered": re.compile(r"\b(?:audience|recruiter|employer|visitor|reader)\b", re.IGNORECASE),
-        "decision": "Target audience",
-        "why_it_matters": "Shapes tone, hierarchy, and which projects to highlight first.",
-        "suggested_question": "Who is the primary audience for this portfolio (e.g., recruiters, freelance clients, or peers)?",
-        "priority": "high",
-    },
-    {
-        "when_source": re.compile(r"\babout\b", re.IGNORECASE),
-        "require_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
-        "skip_if_source": re.compile(
-            r"\b(?:bio|biography|resume|cv|experience|skills|education|story)\b",
-            re.IGNORECASE,
-        ),
-        "skip_if_covered": re.compile(r"\babout\b|\bbio\b|\bresume\b|\bexperience\b", re.IGNORECASE),
-        "decision": "About page content",
-        "why_it_matters": "Determines page layout, copy length, and media assets needed.",
-        "suggested_question": "What content should appear on the About page (e.g., bio, skills, resume download, or photo)?",
-        "priority": "high",
-    },
-    {
-        "when_source": re.compile(r"\b(?:projects?|gallery)\b", re.IGNORECASE),
-        "require_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
-        "skip_if_source": re.compile(
-            r"\b(?:case stud\w*|metadata|screenshots?|live demo|github|links?|categor\w*|filter\w*|tech stack)\b",
-            re.IGNORECASE,
-        ),
-        "skip_if_covered": re.compile(r"\bproject\w*\b|\bgallery\b|\bmetadata\b|\bcase stud\w*\b", re.IGNORECASE),
-        "decision": "Project details and metadata",
-        "why_it_matters": "Defines the card layout, detail views, and content structure for the gallery.",
-        "suggested_question": "How many projects will be showcased, and what details should each entry include (title, summary, tech stack, images, or links)?",
-        "priority": "high",
-    },
-    {
-        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
-        "skip_if_source": re.compile(
-            r"\b(?:contact|email|form|inquiry|linkedin|social|calendly|phone)\b",
-            re.IGNORECASE,
-        ),
-        "skip_if_covered": re.compile(r"\bcontact\b|\binquir\w*\b|\bemail\b|\bsocial\b", re.IGNORECASE),
-        "decision": "Contact functionality",
-        "why_it_matters": "Clarifies whether visitors need a way to reach out and whether backend/form handling is required.",
-        "suggested_question": "Should the site include a contact option (e.g., contact form, email link, or social links)?",
-        "priority": "medium",
-    },
-    {
-        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
-        "skip_if_source": re.compile(
-            r"\b(?:minimal|dark theme|light theme|brand|colors?|colours?|fonts?|typography|figma|wireframe|reference)\b",
-            re.IGNORECASE,
-        ),
-        "skip_if_covered": re.compile(r"\bdesign\b|\bvisual\b|\bstyle\b|\bbrand\b|\bcolor\b|\breference\b|\bmodern\b", re.IGNORECASE),
-        "decision": "Design direction",
-        "why_it_matters": "Sets visual style, typography, and layout expectations before design begins.",
-        "suggested_question": "Do you have a preferred visual style, color palette, or reference websites for the design?",
-        "priority": "medium",
-    },
-)
+def _question_dedupe_key(text: str) -> str:
+    return _normalize_key(text.rstrip("?.! "))
 
 
-def derive_missing_decisions(
+def merge_review_decisions(
+    base_response: AnalysisResponse,
+    review_output: LLMDecisionReviewOutput,
     source: str,
-    requirements: list[Requirement],
-    ambiguity_flags: list[AmbiguityFlag],
-    existing_decisions: list[UnresolvedDecision],
-) -> list[UnresolvedDecision]:
+    evidence_map: dict[str, EvidenceSpan],
+    max_added: int = 5,
+) -> tuple[AnalysisResponse, int, int]:
     """
-    Provide deterministic, product-relevant missing decisions ONLY when the model
-    returned no missing requirements and no unresolved decisions at all.
-    Never promotes inferred items into confirmed scope.
+    Validate and merge domain-agnostic second-pass unresolved decisions onto an
+    already-verified AnalysisResponse.
+
+    Never alters confirmed/unclear requirements, evidence quotes, ambiguity flags,
+    or the deliverables checklist.
+
+    Returns: (updated_response, added_count, filtered_irrelevant_count)
     """
-    has_missing_req = any(r.status == "missing" for r in requirements)
-    if has_missing_req or existing_decisions:
-        return []
+    existing_decision_keys = {
+        _normalize_key(d.decision) for d in base_response.unresolved_decisions
+    }
+    existing_question_keys = {
+        _question_dedupe_key(q.question) for q in base_response.client_questions
+    }
+    existing_flag_keys = {
+        _normalize_key(f.term) for f in base_response.ambiguity_flags
+    }
+    existing_flag_q_keys = {
+        _question_dedupe_key(f.clarification_needed)
+        for f in base_response.ambiguity_flags
+    }
 
-    coverage_corpus = " ".join(
-        [
-            *[r.statement for r in requirements if r.status != "confirmed"],
-            *[r.client_question or "" for r in requirements],
-            *[f.term for f in ambiguity_flags],
-            *[f.clarification_needed for f in ambiguity_flags],
-            *[d.decision for d in existing_decisions],
-            *[d.suggested_question for d in existing_decisions],
-        ]
-    )
+    added_decisions: list[UnresolvedDecision] = []
+    filtered_irrelevant = 0
 
-    derived: list[UnresolvedDecision] = []
-    for rule in _DECISION_RULES:
-        if "require_source" in rule and not rule["require_source"].search(source):
+    for raw_dec in review_output.unresolved_decisions:
+        decision = raw_dec.decision.strip()
+        suggested_q = raw_dec.suggested_question.strip()
+        if not decision or not suggested_q:
             continue
-        if not rule["when_source"].search(source):
+
+        if _is_irrelevant_for_request(f"{decision} {suggested_q}", source):
+            filtered_irrelevant += 1
+            logger.info(
+                "Filtered irrelevant second-pass decision: %s", decision
+            )
             continue
-        if rule["skip_if_source"].search(source):
+
+        if len(added_decisions) >= max_added:
             continue
-        if rule["skip_if_covered"].search(coverage_corpus):
-            continue
-        if _is_irrelevant_for_request(
-            f"{rule['decision']} {rule['suggested_question']}", source
+
+        dec_key = _normalize_key(decision)
+        q_key = _question_dedupe_key(suggested_q)
+        if (
+            dec_key in existing_decision_keys
+            or dec_key in existing_flag_keys
+            or q_key in existing_question_keys
+            or q_key in existing_flag_q_keys
         ):
             continue
-        derived.append(
+
+        existing_decision_keys.add(dec_key)
+        existing_question_keys.add(q_key)
+        added_decisions.append(
             UnresolvedDecision(
-                decision=rule["decision"],
-                why_it_matters=rule["why_it_matters"],
-                suggested_question=rule["suggested_question"],
-                priority=rule["priority"],
+                decision=decision,
+                why_it_matters=raw_dec.why_it_matters.strip()
+                or "Materially affects scope, implementation, or delivery.",
+                suggested_question=suggested_q,
+                priority=raw_dec.priority,
             )
         )
-        if len(derived) >= 5:
-            break
 
-    return derived
+    if not added_decisions:
+        return base_response, 0, filtered_irrelevant
+
+    all_decisions = [*base_response.unresolved_decisions, *added_decisions]
+    updated_unresolved_fields = _dedupe_preserve_order(
+        [
+            *base_response.brief.unresolved_fields,
+            *(d.decision for d in added_decisions),
+        ]
+    )
+    updated_brief = base_response.brief.model_copy(
+        update={"unresolved_fields": updated_unresolved_fields}
+    )
+    updated_questions = build_client_questions(
+        base_response.requirements,
+        base_response.ambiguity_flags,
+        all_decisions,
+    )
+
+    candidate = base_response.model_copy(
+        update={
+            "unresolved_decisions": all_decisions,
+            "brief": updated_brief,
+            "client_questions": updated_questions,
+        }
+    )
+    issues = validate_analysis_response(candidate, source, evidence_map)
+    if issues:
+        logger.warning(
+            "Second-pass decision merge failed integrity validation; keeping pass-1 output: %s",
+            issues,
+        )
+        return base_response, 0, filtered_irrelevant
+
+    return candidate, len(added_decisions), filtered_irrelevant
 
 
 def build_brief(
@@ -656,6 +655,7 @@ def build_analysis_response(
     requirements: list[Requirement] = []
     seen_req_keys: set[tuple[str, str | None]] = set()
 
+    filtered_missing_count = 0
     for idx, raw_req in enumerate(llm_output.requirements, start=1):
         statement = raw_req.statement.strip()
         if not statement:
@@ -686,6 +686,7 @@ def build_analysis_response(
             if _is_irrelevant_for_request(
                 f"{statement} {client_question or ''}", source
             ):
+                filtered_missing_count += 1
                 logger.info(
                     "Filtered irrelevant missing requirement for request: %s",
                     statement,
@@ -768,6 +769,7 @@ def build_analysis_response(
 
     unresolved_decisions: list[UnresolvedDecision] = []
     seen_decisions: set[str] = set()
+    filtered_decision_count = 0
 
     for raw_dec in llm_output.unresolved_decisions:
         decision = raw_dec.decision.strip()
@@ -776,6 +778,7 @@ def build_analysis_response(
         if _is_irrelevant_for_request(
             f"{decision} {raw_dec.suggested_question}", source
         ):
+            filtered_decision_count += 1
             logger.info(
                 "Filtered irrelevant unresolved decision for request: %s",
                 decision,
@@ -796,14 +799,21 @@ def build_analysis_response(
             )
         )
 
-    # When the LLM omits all missing decisions for a terse request, derive up to 5
-    # conservative, product-relevant decisions (never added to confirmed_scope).
-    if not unresolved_decisions and not any(r.status == "missing" for r in requirements):
-        unresolved_decisions.extend(
-            derive_missing_decisions(
-                source, requirements, ambiguity_flags, unresolved_decisions
-            )
-        )
+    logger.info(
+        "build_analysis_summary %s",
+        json.dumps(
+            {
+                "raw_req_confirmed": sum(1 for r in llm_output.requirements if r.status == "confirmed"),
+                "raw_req_unclear": sum(1 for r in llm_output.requirements if r.status == "unclear"),
+                "raw_req_missing": sum(1 for r in llm_output.requirements if r.status == "missing"),
+                "raw_ambiguity_flags": len(llm_output.ambiguity_flags),
+                "raw_unresolved_decisions": len(llm_output.unresolved_decisions),
+                "filtered_irrelevant_missing": filtered_missing_count,
+                "filtered_irrelevant_decisions": filtered_decision_count,
+            },
+            sort_keys=True,
+        ),
+    )
 
     brief = build_brief(llm_output, requirements, unresolved_decisions)
     checklist = build_deliverables_checklist(requirements)
@@ -977,6 +987,62 @@ def call_ollama(
     return data
 
 
+def call_ollama_decision_review(
+    source: str,
+    confirmed_statements: list[str],
+    ambiguity_terms: list[str],
+) -> dict[str, Any]:
+    """Run the focused second-pass decision review against local Ollama."""
+    url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
+    schema = build_decision_review_schema()
+    user_prompt = build_decision_review_prompt(
+        source, confirmed_statements, ambiguity_terms
+    )
+    payload = {
+        "model": settings.ollama_model,
+        "stream": False,
+        "think": False,
+        "format": schema,
+        "options": {
+            "temperature": 0,
+            "num_ctx": settings.ollama_num_ctx,
+        },
+        "messages": [
+            {"role": "system", "content": DECISION_REVIEW_SYSTEM_INSTRUCTIONS},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    try:
+        with httpx.Client(timeout=settings.ollama_timeout) as client:
+            response = client.post(url, json=payload)
+            response.raise_for_status()
+        result = response.json()
+    except httpx.TimeoutException as exc:
+        raise AnalyzerFailure("Ollama decision review timed out.") from exc
+    except httpx.HTTPStatusError as exc:
+        raise AnalyzerFailure(
+            f"Ollama decision review returned HTTP {exc.response.status_code}."
+        ) from exc
+    except httpx.RequestError as exc:
+        raise AnalyzerFailure("Cannot connect to Ollama for decision review.") from exc
+    except ValueError as exc:
+        raise AnalyzerFailure("Ollama decision review returned invalid JSON.") from exc
+
+    content = result.get("message", {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise AnalyzerFailure("Ollama decision review returned an empty response.")
+
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise AnalyzerFailure("Ollama decision review generated invalid JSON.") from exc
+
+    if not isinstance(data, dict):
+        raise AnalyzerFailure("Ollama decision review response must be a JSON object.")
+    return data
+
+
 def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse:
     """
     Provider-independent hybrid evidence-grounded analysis pipeline:
@@ -998,9 +1064,55 @@ def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse
 
     evidence_spans = extract_evidence_spans(source)
     ambiguity_candidates = extract_ambiguity_candidates(source)
+    request_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
     valid_ids = ", ".join(
         span.id for span in (*evidence_spans, *ambiguity_candidates)
     )
+
+    def _log_diagnostics(
+        attempt: int,
+        outcome: str,
+        validated_resp: AnalysisResponse | None = None,
+        second_pass_ran: bool = False,
+        second_pass_outcome: str = "skipped",
+        second_pass_added: int = 0,
+    ) -> None:
+        meta = getattr(provider, "last_call_metadata", None)
+        review_meta = getattr(provider, "last_review_metadata", None)
+        event: dict[str, Any] = {
+            "event": "analysis_diagnostics",
+            "request_sha256_prefix": request_hash,
+            "request_chars": len(source),
+            "provider": provider.name,
+            "model": provider.model,
+            "prompt_version": PROMPT_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "attempt": attempt,
+            "evidence_span_count": len(evidence_spans),
+            "ambiguity_candidate_count": len(ambiguity_candidates),
+            "validation_outcome": outcome,
+            "second_pass_ran": second_pass_ran,
+            "second_pass_outcome": second_pass_outcome,
+            "second_pass_decisions_added": second_pass_added,
+        }
+        if isinstance(meta, dict) and meta:
+            event["response_mode"] = meta.get("response_mode")
+            event["system_fingerprint"] = meta.get("system_fingerprint")
+            event["finish_reason"] = meta.get("finish_reason")
+            event["sampling_params"] = meta.get("sampling_params")
+        if isinstance(review_meta, dict) and review_meta:
+            event["review_completion_tokens"] = review_meta.get("completion_tokens")
+            event["review_prompt_tokens"] = review_meta.get("prompt_tokens")
+        if validated_resp is not None:
+            event["final_counts"] = {
+                "confirmed": sum(1 for r in validated_resp.requirements if r.status == "confirmed"),
+                "unclear": sum(1 for r in validated_resp.requirements if r.status == "unclear"),
+                "missing": sum(1 for r in validated_resp.requirements if r.status == "missing"),
+                "ambiguity_flags": len(validated_resp.ambiguity_flags),
+                "unresolved_decisions": len(validated_resp.unresolved_decisions),
+                "client_questions": len(validated_resp.client_questions),
+            }
+        logger.info("analysis_diagnostics %s", json.dumps(event, sort_keys=True))
 
     feedback: str | None = None
     max_attempts = 2
@@ -1037,6 +1149,7 @@ def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse
             )
 
             if issues or validated is None:
+                _log_diagnostics(attempt, "evidence_error")
                 logger.warning(
                     "Evidence validation failed on attempt %s: %s",
                     attempt,
@@ -1055,6 +1168,52 @@ def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse
                     + " | ".join(issues)
                 )
 
+            # Focused, domain-agnostic second pass ONLY when pass 1 returned zero
+            # missing requirements and zero unresolved decisions.
+            second_pass_ran = False
+            second_pass_outcome = "skipped"
+            second_pass_added = 0
+            needs_review = not validated.unresolved_decisions and not any(
+                r.status == "missing" for r in validated.requirements
+            )
+            if needs_review and hasattr(provider, "generate_decision_review"):
+                second_pass_ran = True
+                try:
+                    confirmed_stmts = [
+                        r.statement for r in validated.requirements if r.status == "confirmed"
+                    ]
+                    amb_terms = [f.term for f in validated.ambiguity_flags]
+                    raw_review = provider.generate_decision_review(
+                        source, confirmed_stmts, amb_terms
+                    )
+                    review_output = LLMDecisionReviewOutput.model_validate(raw_review)
+                    evidence_map = _build_evidence_map(
+                        evidence_spans, ambiguity_candidates
+                    )
+                    validated, second_pass_added, _filtered = merge_review_decisions(
+                        validated, review_output, source, evidence_map
+                    )
+                    second_pass_outcome = "passed"
+                except (
+                    ProviderFailure,
+                    ProviderNotConfigured,
+                    AnalyzerFailure,
+                    ValidationError,
+                ) as exc:
+                    second_pass_outcome = "failed_kept_pass1"
+                    logger.warning(
+                        "Second-pass decision review failed (%s); keeping verified pass-1 output.",
+                        exc,
+                    )
+
+            _log_diagnostics(
+                attempt,
+                "passed",
+                validated,
+                second_pass_ran=second_pass_ran,
+                second_pass_outcome=second_pass_outcome,
+                second_pass_added=second_pass_added,
+            )
             logger.info(
                 "Hybrid analysis completed cleanly on attempt %s using provider=%s.",
                 attempt,
@@ -1063,6 +1222,7 @@ def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse
             return validated
 
         except ValidationError as exc:
+            _log_diagnostics(attempt, "schema_error")
             logger.warning(
                 "LLM schema validation failed on attempt %s: %s",
                 attempt,
@@ -1105,7 +1265,11 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
             f"Unsupported LLM provider for analyze_with_ollama: {settings.llm_provider.strip()}"
         )
     try:
-        provider = create_provider("ollama", ollama_call_fn=call_ollama)
+        provider = create_provider(
+            "ollama",
+            ollama_call_fn=call_ollama,
+            ollama_review_fn=call_ollama_decision_review,
+        )
     except ProviderNotConfigured as exc:
         raise AnalyzerNotConfigured(str(exc)) from exc
     return _run_hybrid_pipeline(source, provider)
@@ -1124,7 +1288,9 @@ def analyze_request(source: str) -> AnalysisResponse:
     """Provider-independent entry point for the API (no silent fallback)."""
     try:
         provider = create_provider(
-            settings.llm_provider, ollama_call_fn=call_ollama
+            settings.llm_provider,
+            ollama_call_fn=call_ollama,
+            ollama_review_fn=call_ollama_decision_review,
         )
     except ProviderNotConfigured as exc:
         raise AnalyzerNotConfigured(str(exc)) from exc

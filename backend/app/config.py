@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     groq_timeout: float = 60.0
     groq_max_completion_tokens: int = 4096
     groq_reasoning_effort: str = "low"
+    groq_seed: int | None = 42
 
     frontend_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_request_chars: int = 12000
@@ -27,6 +28,15 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_provider(cls, value: str) -> str:
         return value.strip().lower()
+
+    @field_validator("groq_seed", mode="before")
+    @classmethod
+    def parse_optional_seed(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     model_config = SettingsConfigDict(
         env_file=".env",

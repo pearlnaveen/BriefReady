@@ -113,7 +113,11 @@ def test_analyze_request_dispatches_normalized_groq_without_ollama():
         GroqProvider,
         "generate_classification",
         return_value=_valid_llm_payload(),
-    ) as mock_groq, patch("app.analyzer.call_ollama") as mock_ollama:
+    ) as mock_groq, patch.object(
+        GroqProvider,
+        "generate_decision_review",
+        return_value={"unresolved_decisions": []},
+    ), patch("app.analyzer.call_ollama") as mock_ollama:
         result = analyze_request(PORTFOLIO_REQUEST)
 
     assert mock_groq.call_count == 1
@@ -284,7 +288,11 @@ def test_groq_invalid_evidence_id_retries_once_then_succeeds():
         GroqProvider,
         "generate_classification",
         side_effect=[bad_payload, good_payload],
-    ) as mock_gen, patch("app.analyzer.call_ollama") as mock_ollama:
+    ) as mock_gen, patch.object(
+        GroqProvider,
+        "generate_decision_review",
+        return_value={"unresolved_decisions": []},
+    ), patch("app.analyzer.call_ollama") as mock_ollama:
         result = analyze_request(PORTFOLIO_REQUEST)
 
     assert mock_gen.call_count == 2
@@ -317,6 +325,10 @@ def test_final_integrity_validation_rejects_tampered_evidence_quote():
         GroqProvider,
         "generate_classification",
         return_value=_valid_llm_payload(),
+    ), patch.object(
+        GroqProvider,
+        "generate_decision_review",
+        return_value={"unresolved_decisions": []},
     ):
         result = analyze_request(PORTFOLIO_REQUEST)
 
@@ -346,6 +358,10 @@ def test_api_analyze_with_groq_missing_key_returns_503_and_valid_returns_200():
         GroqProvider,
         "generate_classification",
         return_value=_valid_llm_payload(),
+    ), patch.object(
+        GroqProvider,
+        "generate_decision_review",
+        return_value={"unresolved_decisions": []},
     ):
         resp_200 = client.post("/api/analyze", json={"request_text": PORTFOLIO_REQUEST})
     assert resp_200.status_code == 200

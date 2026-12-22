@@ -8,8 +8,13 @@ import httpx
 
 from .config import settings
 from .evidence import EvidenceSpan
-from .prompts import SYSTEM_INSTRUCTIONS, build_classification_prompt
-from .schemas import build_llm_response_schema
+from .prompts import (
+    DECISION_REVIEW_SYSTEM_INSTRUCTIONS,
+    SYSTEM_INSTRUCTIONS,
+    build_classification_prompt,
+    build_decision_review_prompt,
+)
+from .schemas import build_decision_review_schema, build_llm_response_schema
 
 
 logger = logging.getLogger("briefready.providers")
@@ -44,6 +49,14 @@ class LLMProvider(Protocol):
         evidence_spans: list[EvidenceSpan],
         ambiguity_candidates: list[EvidenceSpan],
         feedback: str | None = None,
+    ) -> dict[str, Any]:
+        ...
+
+    def generate_decision_review(
+        self,
+        source: str,
+        confirmed_statements: list[str],
+        ambiguity_terms: list[str],
     ) -> dict[str, Any]:
         ...
 
@@ -104,9 +117,13 @@ class OllamaProvider:
             dict[str, Any],
         ]
         | None = None,
+        review_fn: Callable[[str, list[str], list[str]], dict[str, Any]] | None = None,
     ) -> None:
         self.model = model or settings.ollama_model
         self._call_fn = call_fn
+        self._review_fn = review_fn
+        self.last_call_metadata: dict[str, Any] = {}
+        self.last_review_metadata: dict[str, Any] = {}
 
     def generate_classification(
         self,
@@ -118,6 +135,16 @@ class OllamaProvider:
         if self._call_fn is None:
             raise ProviderNotConfigured("Ollama caller is not configured.")
         return self._call_fn(source, evidence_spans, ambiguity_candidates, feedback)
+
+    def generate_decision_review(
+        self,
+        source: str,
+        confirmed_statements: list[str],
+        ambiguity_terms: list[str],
+    ) -> dict[str, Any]:
+        if self._review_fn is None:
+            return {"unresolved_decisions": []}
+        return self._review_fn(source, confirmed_statements, ambiguity_terms)
 
 
 class GroqProvider:
@@ -139,6 +166,7 @@ class GroqProvider:
         timeout: float | None = None,
         max_completion_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        seed: int | None = -1,
     ) -> None:
         self.api_key = (api_key if api_key is not None else settings.groq_api_key).strip()
         self.base_url = (
@@ -159,11 +187,16 @@ class GroqProvider:
         self.reasoning_effort = (
             effort if effort in _VALID_GROQ_REASONING_EFFORTS else "low"
         )
+        self.seed = settings.groq_seed if seed == -1 else seed
+        # Safe per-call metadata (no API keys, headers, or user text).
+        self.last_call_metadata: dict[str, Any] = {}
+        self.last_review_metadata: dict[str, Any] = {}
 
     def _build_payload(
         self,
         user_prompt: str,
         response_format: dict[str, Any],
+        system_instructions: str = SYSTEM_INSTRUCTIONS,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -171,10 +204,12 @@ class GroqProvider:
             "max_completion_tokens": self.max_completion_tokens,
             "response_format": response_format,
             "messages": [
-                {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+                {"role": "system", "content": system_instructions},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self.seed is not None:
+            payload["seed"] = self.seed
         # Only attach reasoning_effort for models known to support it (e.g. gpt-oss).
         if "gpt-oss" in self.model.lower():
             payload["reasoning_effort"] = self.reasoning_effort
@@ -220,13 +255,14 @@ class GroqProvider:
             f"Groq API rejected the request (HTTP {status})."
         )
 
-    def generate_classification(
+    def _execute_structured_call(
         self,
-        source: str,
-        evidence_spans: list[EvidenceSpan],
-        ambiguity_candidates: list[EvidenceSpan],
-        feedback: str | None = None,
-    ) -> dict[str, Any]:
+        system_instructions: str,
+        user_prompt: str,
+        schema_name: str,
+        schema: dict[str, Any],
+        log_event: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not self.api_key:
             raise ProviderNotConfigured(
                 "GROQ_API_KEY is not configured. Set GROQ_API_KEY in the backend environment."
@@ -241,31 +277,19 @@ class GroqProvider:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        evidence_ids = [span.id for span in evidence_spans]
-        ambiguity_ids = [span.id for span in ambiguity_candidates]
-        schema = build_llm_response_schema(evidence_ids, ambiguity_ids)
-        user_prompt = build_classification_prompt(
-            source, evidence_spans, ambiguity_candidates, feedback
-        )
-
-        logger.debug(
-            "Calling Groq model=%s (spans=%s, ambs=%s, mode=json_schema)",
-            self.model,
-            len(evidence_spans),
-            len(ambiguity_candidates),
-        )
-
         schema_format = {
             "type": "json_schema",
             "json_schema": {
-                "name": "briefready_analysis",
+                "name": schema_name,
                 "strict": True,
                 "schema": schema,
             },
         }
-        response = self._post_chat_completion(
-            url, headers, self._build_payload(user_prompt, schema_format)
+        response_mode = "json_schema"
+        request_payload = self._build_payload(
+            user_prompt, schema_format, system_instructions
         )
+        response = self._post_chat_completion(url, headers, request_payload)
 
         if _should_fallback_to_json_object(response):
             logger.warning(
@@ -273,16 +297,16 @@ class GroqProvider:
                 "retrying with json_object mode and strict local validation.",
                 self.model,
             )
+            response_mode = "json_object"
             fallback_prompt = (
                 f"{user_prompt}\n\n"
                 "Return ONLY a single JSON object matching this exact schema:\n"
                 f"{json.dumps(schema)}"
             )
-            response = self._post_chat_completion(
-                url,
-                headers,
-                self._build_payload(fallback_prompt, {"type": "json_object"}),
+            request_payload = self._build_payload(
+                fallback_prompt, {"type": "json_object"}, system_instructions
             )
+            response = self._post_chat_completion(url, headers, request_payload)
 
         if response.status_code >= 400:
             self._handle_http_error(response)
@@ -296,9 +320,95 @@ class GroqProvider:
         if not isinstance(choices, list) or not choices:
             raise ProviderFailure("Groq API returned no completion choices.")
 
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = (
+            first_choice.get("message")
+            if isinstance(first_choice.get("message"), dict)
+            else None
+        )
         content = message.get("content") if isinstance(message, dict) else None
-        return _parse_json_object(content, "Groq API")
+        usage = (
+            result.get("usage")
+            if isinstance(result, dict) and isinstance(result.get("usage"), dict)
+            else {}
+        )
+
+        sampling_params = {
+            "temperature": request_payload.get("temperature"),
+            "top_p": request_payload.get("top_p"),
+            "seed": request_payload.get("seed"),
+            "max_completion_tokens": request_payload.get("max_completion_tokens"),
+            "reasoning_effort": request_payload.get("reasoning_effort"),
+        }
+        metadata = {
+            "provider": self.name,
+            "model": self.model,
+            "response_mode": response_mode,
+            "system_fingerprint": (
+                result.get("system_fingerprint") if isinstance(result, dict) else None
+            ),
+            "finish_reason": first_choice.get("finish_reason"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "sampling_params": sampling_params,
+        }
+        logger.info("%s %s", log_event, json.dumps(metadata, sort_keys=True))
+        return _parse_json_object(content, "Groq API"), metadata
+
+    def generate_classification(
+        self,
+        source: str,
+        evidence_spans: list[EvidenceSpan],
+        ambiguity_candidates: list[EvidenceSpan],
+        feedback: str | None = None,
+    ) -> dict[str, Any]:
+        evidence_ids = [span.id for span in evidence_spans]
+        ambiguity_ids = [span.id for span in ambiguity_candidates]
+        schema = build_llm_response_schema(evidence_ids, ambiguity_ids)
+        user_prompt = build_classification_prompt(
+            source, evidence_spans, ambiguity_candidates, feedback
+        )
+        logger.debug(
+            "Calling Groq classification model=%s (spans=%s, ambs=%s)",
+            self.model,
+            len(evidence_spans),
+            len(ambiguity_candidates),
+        )
+        data, metadata = self._execute_structured_call(
+            SYSTEM_INSTRUCTIONS,
+            user_prompt,
+            "briefready_analysis",
+            schema,
+            "llm_provider_response",
+        )
+        self.last_call_metadata = metadata
+        return data
+
+    def generate_decision_review(
+        self,
+        source: str,
+        confirmed_statements: list[str],
+        ambiguity_terms: list[str],
+    ) -> dict[str, Any]:
+        schema = build_decision_review_schema()
+        user_prompt = build_decision_review_prompt(
+            source, confirmed_statements, ambiguity_terms
+        )
+        logger.debug(
+            "Calling Groq decision review model=%s (confirmed=%s, ambs=%s)",
+            self.model,
+            len(confirmed_statements),
+            len(ambiguity_terms),
+        )
+        data, metadata = self._execute_structured_call(
+            DECISION_REVIEW_SYSTEM_INSTRUCTIONS,
+            user_prompt,
+            "briefready_decision_review",
+            schema,
+            "llm_decision_review_response",
+        )
+        self.last_review_metadata = metadata
+        return data
 
 
 def create_provider(
@@ -308,6 +418,8 @@ def create_provider(
         dict[str, Any],
     ]
     | None = None,
+    ollama_review_fn: Callable[[str, list[str], list[str]], dict[str, Any]]
+    | None = None,
 ) -> LLMProvider:
     """Instantiate the explicitly configured LLM provider with NO silent fallback."""
     selected = (
@@ -315,7 +427,11 @@ def create_provider(
     ).strip().lower()
 
     if selected == "ollama":
-        return OllamaProvider(model=settings.ollama_model, call_fn=ollama_call_fn)
+        return OllamaProvider(
+            model=settings.ollama_model,
+            call_fn=ollama_call_fn,
+            review_fn=ollama_review_fn,
+        )
 
     if selected == "groq":
         if not settings.groq_api_key.strip():

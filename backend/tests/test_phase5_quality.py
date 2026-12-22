@@ -8,14 +8,19 @@ from app.analyzer import (
     build_brief,
     build_client_questions,
     format_scope_summary,
+    merge_review_decisions,
 )
-from app.evidence import extract_ambiguity_candidates, extract_evidence_spans
+from app.evidence import (
+    extract_ambiguity_candidates,
+    extract_evidence_spans,
+)
 from app.pdf_export import _append_section_with_table, _styles, generate_brief_pdf
 from app.schemas import (
     AmbiguityFlag,
     AnalysisResponse,
     ExportPdfRequest,
     LLMClassificationOutput,
+    LLMDecisionReviewOutput,
     Requirement,
     UnresolvedDecision,
 )
@@ -119,8 +124,11 @@ def test_brief_avoids_identical_objective_and_single_scope_summary():
 
 
 def test_portfolio_input_derives_relevant_missing_decisions_when_llm_omits_them():
+    from app.analyzer import _build_evidence_map
+
     spans = extract_evidence_spans(PORTFOLIO_INPUT)
     ambs = extract_ambiguity_candidates(PORTFOLIO_INPUT)
+    evidence_map = _build_evidence_map(spans, ambs)
 
     llm_out = LLMClassificationOutput.model_validate(
         {
@@ -150,12 +158,62 @@ def test_portfolio_input_derives_relevant_missing_decisions_when_llm_omits_them(
         }
     )
 
-    result, issues, rejected = build_analysis_response(
+    base_result, issues, rejected = build_analysis_response(
         llm_out, PORTFOLIO_INPUT, spans, ambs
     )
-    assert result is not None
+    assert base_result is not None
     assert issues == []
     assert rejected == 0
+    assert base_result.unresolved_decisions == []
+
+    # Domain-agnostic second-pass review supplies relevant decisions without touching confirmed scope.
+    review_out = LLMDecisionReviewOutput.model_validate(
+        {
+            "unresolved_decisions": [
+                {
+                    "decision": "Target audience",
+                    "why_it_matters": "Shapes tone and project emphasis.",
+                    "suggested_question": "Who is the primary audience for this portfolio?",
+                    "priority": "high",
+                },
+                {
+                    "decision": "About page content",
+                    "why_it_matters": "Defines layout and media needs.",
+                    "suggested_question": "What content should appear on the About page?",
+                    "priority": "high",
+                },
+                {
+                    "decision": "Project details and metadata",
+                    "why_it_matters": "Defines gallery cards and detail pages.",
+                    "suggested_question": "What details should each project entry include?",
+                    "priority": "high",
+                },
+                {
+                    "decision": "Contact functionality",
+                    "why_it_matters": "Determines whether form handling is needed.",
+                    "suggested_question": "Should visitors have a contact form or email link?",
+                    "priority": "medium",
+                },
+                {
+                    "decision": "Design direction",
+                    "why_it_matters": "Guides typography and color choices.",
+                    "suggested_question": "Do you have preferred colors or design references?",
+                    "priority": "medium",
+                },
+                {
+                    "decision": "File upload limits",
+                    "why_it_matters": "Irrelevant for a static portfolio.",
+                    "suggested_question": "What maximum file upload size should apply?",
+                    "priority": "low",
+                },
+            ]
+        }
+    )
+    result, added, filtered = merge_review_decisions(
+        base_result, review_out, PORTFOLIO_INPUT, evidence_map
+    )
+    assert added == 5
+    assert filtered == 1
 
     # Scope summary formatted naturally
     assert (

@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 Status = Literal["confirmed", "unclear", "missing"]
 Priority = Literal["high", "medium", "low"]
+SCHEMA_VERSION = "strict-enum-v2"
 
 ALLOWED_CATEGORIES: tuple[str, ...] = (
     "Functional",
@@ -217,6 +218,45 @@ class LLMClassificationOutput(BaseModel):
     ambiguity_flags: list[LLMAmbiguityFlag] = Field(default_factory=list)
     unresolved_decisions: list[LLMUnresolvedDecision] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+
+
+class LLMDecisionReviewOutput(BaseModel):
+    """Focused second-pass output listing only material unresolved decisions."""
+
+    unresolved_decisions: list[LLMUnresolvedDecision] = Field(default_factory=list)
+
+
+def build_decision_review_schema() -> dict[str, Any]:
+    """Strict, flat JSON schema for the domain-agnostic second-pass decision review."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "unresolved_decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "decision": {"type": "string"},
+                        "why_it_matters": {"type": "string"},
+                        "suggested_question": {"type": "string"},
+                        "priority": {
+                            "type": "string",
+                            "enum": ["high", "medium", "low"],
+                        },
+                    },
+                    "required": [
+                        "decision",
+                        "why_it_matters",
+                        "suggested_question",
+                        "priority",
+                    ],
+                },
+            }
+        },
+        "required": ["unresolved_decisions"],
+    }
 
 
 # ---------------------------------------------------------------------------

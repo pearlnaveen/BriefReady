@@ -17,8 +17,16 @@ def isolate_settings_and_block_real_http(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "groq_api_key", "")
     monkeypatch.setattr(settings, "groq_model", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "groq_seed", 42)
+    monkeypatch.setattr(settings, "groq_reasoning_effort", "low")
     monkeypatch.setattr(settings, "ollama_model", "qwen3:1.7b")
     monkeypatch.setattr(settings, "max_request_chars", 12000)
+
+    # Keep unit tests that mock only `call_ollama` isolated from real pass-2 HTTP calls.
+    monkeypatch.setattr(
+        "app.analyzer.call_ollama_decision_review",
+        lambda *args, **kwargs: {"unresolved_decisions": []},
+    )
 
     real_send = httpx.Client.send
 
