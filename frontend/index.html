@@ -1,1 +1,27 @@
-<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="theme-color" content="#f6f7fb"/><meta name="description" content="Turn vague project requests into clear, actionable briefs."/><title>BriefReady — Clear scope starts here</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#2f5d3a" />
+    <meta
+      name="description"
+      content="BriefReady turns informal project requests into evidence-backed briefs, deliverables checklists, and prioritized client questions."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/favicon.svg" />
+    <title>BriefReady | Evidence-Backed Project Briefs</title>
+    <script>
+      try {
+        var saved = localStorage.getItem("briefready-theme");
+        var valid = saved === "light" || saved === "dark" ? saved : null;
+        var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.dataset.theme = valid || (prefersDark ? "dark" : "light");
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -8,7 +8,8 @@ export const MIN_REQUEST_CHARS = 12;
 export const MAX_REQUEST_CHARS = 12000;
 // Backend allows up to 2 Ollama attempts (2 x 120s = 240s) inside Cloud Run's 300s limit.
 const ANALYZE_TIMEOUT_MS = 260_000;
-const HEALTH_TIMEOUT_MS = 5_000;
+// Render Free cold starts can take 30-60+ seconds to wake from sleep.
+export const HEALTH_TIMEOUT_MS = 90_000;
 const PDF_TIMEOUT_MS = 30_000;
 
 export interface HealthStatus {
@@ -60,13 +61,26 @@ export function parseApiErrorDetail(
   return fallback;
 }
 
-export async function checkHealth(): Promise<HealthStatus> {
+export async function checkHealth(
+  externalSignal?: AbortSignal
+): Promise<HealthStatus> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
   const timer = window.setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
 
   try {
     const response = await fetch(`${API_BASE}/health`, {
       method: "GET",
+      cache: "no-store",
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -75,6 +89,7 @@ export async function checkHealth(): Promise<HealthStatus> {
     return (await response.json()) as HealthStatus;
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 

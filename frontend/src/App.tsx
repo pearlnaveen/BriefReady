@@ -7,18 +7,24 @@ import {
   ClipboardList,
   Copy,
   Download,
+  FileDown,
   FileText,
   HelpCircle,
   LoaderCircle,
   MessageSquareText,
+  Moon,
+  Plus,
   Quote,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Sun,
+  Trash2,
   Undo2,
-  WandSparkles,
+  X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { BriefReadyLogo } from "./components/BriefReadyLogo";
 import {
   MAX_REQUEST_CHARS,
   MIN_REQUEST_CHARS,
@@ -26,6 +32,11 @@ import {
   checkHealth,
   downloadBriefPdf,
 } from "./api";
+import {
+  createHealthCheckCoordinator,
+  type ApiHealth,
+  type HealthCheckCoordinator,
+} from "./healthMonitor";
 import {
   findQuestionContext,
   formatChecklistMarkdown,
@@ -41,12 +52,74 @@ import type {
   Status,
 } from "./types";
 
-const SAMPLE =
-  "Build a modern e-commerce website quickly with payment integration. Customers should be able to browse products and place orders. The admin should manage the store.";
+const SAMPLES: Array<{ label: string; text: string }> = [
+  {
+    label: "E-commerce",
+    text: "Build a modern e-commerce website quickly with payment integration. Customers should be able to browse products and place orders. The admin should manage the store.",
+  },
+  {
+    label: "Portfolio",
+    text: "Build a personal portfolio website with an About page and a Projects gallery.",
+  },
+  {
+    label: "Healthcare",
+    text: "Build a healthcare appointment booking system where patients can book doctor visits and clinics can manage schedules.",
+  },
+  {
+    label: "Document portal",
+    text: "Build a website where users can upload project documents and search their contents. The website should allow users to view matching documents.",
+  },
+];
+
+type Theme = "light" | "dark";
+
+function getInitialTheme(): Theme {
+  if (typeof window === "undefined") return "light";
+  try {
+    const saved = window.localStorage.getItem("briefready-theme");
+    if (saved === "light" || saved === "dark") return saved;
+    return window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function renderHighlightedRequest(source: string, quote: string | null) {
+  if (!quote) return source;
+  const idx = source.indexOf(quote);
+  if (idx === -1) return source;
+  return (
+    <>
+      {source.slice(0, idx)}
+      <mark className="evidence-mark">{quote}</mark>
+      {source.slice(idx + quote.length)}
+    </>
+  );
+}
+
+function downloadMarkdownFile(projectTitle: string, content: string) {
+  const slug = projectTitle
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  const filename = `briefready-${slug || "project"}-brief.md`;
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+}
 
 type Tab = "analysis" | "brief" | "checklist" | "questions";
 type StatusFilter = "all" | Status;
-type ApiHealth = "checking" | "online" | "offline";
 
 const EMPTY_BRIEF: BriefDraft = {
   project_title: "",
@@ -80,9 +153,32 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("analysis");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [highlightedReqId, setHighlightedReqId] = useState<string | null>(null);
+  const [activeQuote, setActiveQuote] = useState<string | null>(null);
   const [copied, setCopied] = useState("");
+  const [toast, setToast] = useState("");
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [apiHealth, setApiHealth] = useState<ApiHealth>("checking");
+  const [theme, setTheme] = useState<Theme>(getInitialTheme);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem("briefready-theme", theme);
+    } catch {
+      // Ignore storage errors (e.g. private browsing).
+    }
+  }, [theme]);
+
+  const showToast = (message: string) => {
+    setToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast("");
+      toastTimerRef.current = null;
+    }, 2000);
+  };
 
   const [brief, setBrief] = useState<BriefDraft>(EMPTY_BRIEF);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
@@ -90,18 +186,26 @@ export default function App() {
   const [questions, setQuestions] = useState<ClientQuestion[]>([]);
 
   const inFlightRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const healthCoordinatorRef = useRef<HealthCheckCoordinator | null>(null);
 
   useEffect(() => {
-    let active = true;
-    checkHealth()
-      .then(() => {
-        if (active) setApiHealth("online");
-      })
-      .catch(() => {
-        if (active) setApiHealth("offline");
-      });
     return () => {
-      active = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const coordinator = createHealthCheckCoordinator(checkHealth, setApiHealth);
+    healthCoordinatorRef.current = coordinator;
+    void coordinator.start();
+    return () => {
+      coordinator.dispose();
+      if (healthCoordinatorRef.current === coordinator) {
+        healthCoordinatorRef.current = null;
+      }
     };
   }, []);
 
@@ -163,10 +267,11 @@ export default function App() {
     setError("");
     setResult(null);
     setHighlightedReqId(null);
+    setActiveQuote(null);
 
     try {
       const data = await analyseRequest(trimmed);
-      setApiHealth("online");
+      healthCoordinatorRef.current?.markOnline();
       setResult(data);
       setBrief(cloneBrief(data.brief));
       setChecklist(data.deliverables_checklist.map((item) => ({ ...item })));
@@ -193,12 +298,46 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(label);
+      showToast("Copied to clipboard");
       window.setTimeout(() => setCopied(""), 1800);
     } catch {
       setError(
         "Clipboard permission was blocked. Select and copy the text manually."
       );
     }
+  }
+
+  function handleDownloadMarkdown() {
+    if (!result) return;
+    downloadMarkdownFile(brief.project_title, getFullBrief());
+    showToast("Downloaded Markdown brief");
+  }
+
+  function toggleAllChecklist(done: boolean) {
+    const next: Record<string, boolean> = {};
+    for (const item of checklist) {
+      next[item.id] = done;
+    }
+    setCompletedIds(next);
+  }
+
+  function addBriefListItem(
+    field: "confirmed_scope" | "unresolved_fields" | "assumptions"
+  ) {
+    setBrief((prev) => ({
+      ...prev,
+      [field]: [...prev[field], ""],
+    }));
+  }
+
+  function removeBriefListItem(
+    field: "confirmed_scope" | "unresolved_fields" | "assumptions",
+    index: number
+  ) {
+    setBrief((prev) => ({
+      ...prev,
+      [field]: prev[field].filter((_, j) => j !== index),
+    }));
   }
 
   async function handleDownloadPdf() {
@@ -242,6 +381,7 @@ export default function App() {
     setResult(null);
     setError("");
     setHighlightedReqId(null);
+    setActiveQuote(null);
     setStatusFilter("all");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -280,25 +420,48 @@ export default function App() {
   const healthLabel =
     apiHealth === "online"
       ? "API online"
+      : apiHealth === "waking"
+      ? "Waking up…"
       : apiHealth === "offline"
       ? "API offline"
       : "Checking API…";
 
+  const healthTitle =
+    apiHealth === "waking"
+      ? "The backend is waking up from sleep (Render Free cold start). You can still submit a request."
+      : apiHealth === "offline"
+      ? "Health check could not reach the backend yet. You can still try submitting a request."
+      : healthLabel;
+
   return (
     <div className="app">
       <header className="topbar">
-        <a className="brand" href="#">
-          <span className="brand-icon">
-            <WandSparkles size={18} />
-          </span>
+        <a className="brand" href="#" aria-label="BriefReady home">
+          <BriefReadyLogo size={34} />
           brief<span>ready</span>
         </a>
         <div className="top-right">
-          <span className={`health-badge ${apiHealth}`} title={healthLabel}>
+          <span
+            className={`health-badge ${apiHealth}`}
+            title={healthTitle}
+            role="status"
+            aria-live="polite"
+          >
             <i />
             {healthLabel}
           </span>
           <span className="workspace-label">Requirement clarity workspace</span>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            aria-label={
+              theme === "dark" ? "Switch to light mode" : "Switch to dark mode"
+            }
+            title={theme === "dark" ? "Light mode" : "Dark mode"}
+          >
+            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
           <b>BR</b>
         </div>
       </header>
@@ -394,16 +557,23 @@ export default function App() {
                   </em>
                 )}
               </span>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => {
-                  setRequest(SAMPLE);
-                  setError("");
-                }}
-              >
-                Use sample request ↗
-              </button>
+              <div className="sample-pills" role="group" aria-label="Sample project requests">
+                <span className="sample-label">Samples:</span>
+                {SAMPLES.map((sample) => (
+                  <button
+                    type="button"
+                    key={sample.label}
+                    className="sample-pill"
+                    disabled={loading}
+                    onClick={() => {
+                      setRequest(sample.text);
+                      setError("");
+                    }}
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {error && (
@@ -434,8 +604,8 @@ export default function App() {
 
             {loading && (
               <div className="loading-note" role="status">
-                Extracting verbatim evidence spans, classifying requirements via
-                Ollama, and validating every quote…
+                Extracting verbatim evidence spans, classifying requirements, and
+                validating every quote…
               </div>
             )}
 
@@ -504,8 +674,19 @@ export default function App() {
               <div>
                 <Quote size={16} />
                 <section>
-                  <b>Original request preserved (immutable)</b>
-                  <p>{result.original_request}</p>
+                  <div className="summary-head">
+                    <b>Original request preserved (immutable)</b>
+                    {activeQuote && (
+                      <button
+                        type="button"
+                        className="clear-highlight"
+                        onClick={() => setActiveQuote(null)}
+                      >
+                        <X size={11} /> Clear highlight
+                      </button>
+                    )}
+                  </div>
+                  <p>{renderHighlightedRequest(result.original_request, activeQuote)}</p>
                 </section>
               </div>
               <div className="counts">
@@ -581,9 +762,18 @@ export default function App() {
                         <h4>{item.statement}</h4>
                         <p>{item.explanation}</p>
                         {item.evidence_quote ? (
-                          <blockquote>
+                          <button
+                            type="button"
+                            className={`quote-btn ${activeQuote === item.evidence_quote ? "active" : ""}`}
+                            title="Click to highlight this exact quote in the original request"
+                            onClick={() =>
+                              setActiveQuote((prev) =>
+                                prev === item.evidence_quote ? null : item.evidence_quote ?? null
+                              )
+                            }
+                          >
                             <Quote size={13} /> “{item.evidence_quote}”
-                          </blockquote>
+                          </button>
                         ) : (
                           <div className="missing-cue">
                             No source quote — unspecified in the original
@@ -617,9 +807,18 @@ export default function App() {
                         <div className="side-item" key={`${flag.term}-${idx}`}>
                           <b>“{flag.term}”</b>
                           <p>{flag.why_unclear}</p>
-                          <div className="side-quote">
+                          <button
+                            type="button"
+                            className={`side-quote quote-btn-sm ${activeQuote === flag.evidence_quote ? "active" : ""}`}
+                            title="Highlight this quote in the original request"
+                            onClick={() =>
+                              setActiveQuote((prev) =>
+                                prev === flag.evidence_quote ? null : flag.evidence_quote
+                              )
+                            }
+                          >
                             <Quote size={11} /> “{flag.evidence_quote}”
-                          </div>
+                          </button>
                           <small>Ask: {flag.clarification_needed}</small>
                         </div>
                       ))
@@ -743,23 +942,44 @@ export default function App() {
 
                 <div className="edit-cols">
                   <div>
-                    <label>Confirmed scope (AI-verified confirmed items)</label>
+                    <div className="list-label-row">
+                      <label>Confirmed scope (AI-verified confirmed items)</label>
+                      <button
+                        type="button"
+                        className="add-item-btn"
+                        onClick={() => addBriefListItem("confirmed_scope")}
+                      >
+                        <Plus size={12} /> Add
+                      </button>
+                    </div>
                     {brief.confirmed_scope.length ? (
                       brief.confirmed_scope.map((item, i) => (
-                        <textarea
-                          className="list-edit"
-                          rows={2}
-                          key={`confirmed-${i}`}
-                          value={item}
-                          onChange={(e) =>
-                            setBrief({
-                              ...brief,
-                              confirmed_scope: brief.confirmed_scope.map(
-                                (v, j) => (i === j ? e.target.value : v)
-                              ),
-                            })
-                          }
-                        />
+                        <div className="list-edit-row" key={`confirmed-${i}`}>
+                          <textarea
+                            className="list-edit"
+                            rows={2}
+                            value={item}
+                            onChange={(e) =>
+                              setBrief({
+                                ...brief,
+                                confirmed_scope: brief.confirmed_scope.map(
+                                  (v, j) => (i === j ? e.target.value : v)
+                                ),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="remove-item-btn"
+                            aria-label="Remove confirmed scope item"
+                            title="Remove item"
+                            onClick={() =>
+                              removeBriefListItem("confirmed_scope", i)
+                            }
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       ))
                     ) : (
                       <div className="empty-state">
@@ -768,23 +988,44 @@ export default function App() {
                     )}
                   </div>
                   <div>
-                    <label>To be confirmed</label>
+                    <div className="list-label-row">
+                      <label>To be confirmed</label>
+                      <button
+                        type="button"
+                        className="add-item-btn"
+                        onClick={() => addBriefListItem("unresolved_fields")}
+                      >
+                        <Plus size={12} /> Add
+                      </button>
+                    </div>
                     {brief.unresolved_fields.length ? (
                       brief.unresolved_fields.map((item, i) => (
-                        <textarea
-                          className="list-edit tbc"
-                          rows={2}
-                          key={`tbc-${i}`}
-                          value={item}
-                          onChange={(e) =>
-                            setBrief({
-                              ...brief,
-                              unresolved_fields: brief.unresolved_fields.map(
-                                (v, j) => (i === j ? e.target.value : v)
-                              ),
-                            })
-                          }
-                        />
+                        <div className="list-edit-row" key={`tbc-${i}`}>
+                          <textarea
+                            className="list-edit tbc"
+                            rows={2}
+                            value={item}
+                            onChange={(e) =>
+                              setBrief({
+                                ...brief,
+                                unresolved_fields: brief.unresolved_fields.map(
+                                  (v, j) => (i === j ? e.target.value : v)
+                                ),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="remove-item-btn"
+                            aria-label="Remove unresolved item"
+                            title="Remove item"
+                            onClick={() =>
+                              removeBriefListItem("unresolved_fields", i)
+                            }
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       ))
                     ) : (
                       <div className="empty-state">
@@ -795,23 +1036,42 @@ export default function App() {
                 </div>
 
                 <div className="assumptions-block">
-                  <label>Assumptions</label>
+                  <div className="list-label-row">
+                    <label>Assumptions</label>
+                    <button
+                      type="button"
+                      className="add-item-btn"
+                      onClick={() => addBriefListItem("assumptions")}
+                    >
+                      <Plus size={12} /> Add
+                    </button>
+                  </div>
                   {brief.assumptions.length ? (
                     brief.assumptions.map((item, i) => (
-                      <textarea
-                        className="list-edit"
-                        rows={2}
-                        key={`assumption-${i}`}
-                        value={item}
-                        onChange={(e) =>
-                          setBrief({
-                            ...brief,
-                            assumptions: brief.assumptions.map((v, j) =>
-                              i === j ? e.target.value : v
-                            ),
-                          })
-                        }
-                      />
+                      <div className="list-edit-row" key={`assumption-${i}`}>
+                        <textarea
+                          className="list-edit"
+                          rows={2}
+                          value={item}
+                          onChange={(e) =>
+                            setBrief({
+                              ...brief,
+                              assumptions: brief.assumptions.map((v, j) =>
+                                i === j ? e.target.value : v
+                              ),
+                            })
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="remove-item-btn"
+                          aria-label="Remove assumption"
+                          title="Remove item"
+                          onClick={() => removeBriefListItem("assumptions", i)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     ))
                   ) : (
                     <div className="empty-state">
@@ -833,23 +1093,43 @@ export default function App() {
                       uses standard Markdown <code>[x]</code> / <code>[ ]</code>
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    className="copy"
-                    onClick={() =>
-                      void copy(
-                        "checklist",
-                        formatChecklistMarkdown(checklist, completedIds)
-                      )
-                    }
-                  >
-                    {copied === "checklist" ? (
-                      <Check size={14} />
-                    ) : (
-                      <Copy size={14} />
-                    )}{" "}
-                    {copied === "checklist" ? "Copied" : "Copy checklist"}
-                  </button>
+                  <div className="head-actions">
+                    {checklist.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => toggleAllChecklist(true)}
+                        >
+                          Mark all done
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          onClick={() => toggleAllChecklist(false)}
+                        >
+                          Clear all
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="copy"
+                      onClick={() =>
+                        void copy(
+                          "checklist",
+                          formatChecklistMarkdown(checklist, completedIds)
+                        )
+                      }
+                    >
+                      {copied === "checklist" ? (
+                        <Check size={14} />
+                      ) : (
+                        <Copy size={14} />
+                      )}{" "}
+                      {copied === "checklist" ? "Copied" : "Copy checklist"}
+                    </button>
+                  </div>
                 </div>
 
                 {checklist.length ? (
@@ -1019,6 +1299,13 @@ export default function App() {
                 <button
                   type="button"
                   className="secondary"
+                  onClick={handleDownloadMarkdown}
+                >
+                  <FileDown size={14} /> Download .md
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
                   disabled={downloadingPdf}
                   onClick={() => void handleDownloadPdf()}
                 >
@@ -1047,6 +1334,12 @@ export default function App() {
           <span>Clear scope starts with clear questions.</span>
         </footer>
       </main>
+
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          <Check size={14} /> {toast}
+        </div>
+      )}
     </div>
   );
 }
