@@ -208,6 +208,218 @@ def _is_irrelevant_for_request(text: str, source: str) -> bool:
     return False
 
 
+_SENTENCE_END_CHARS = ".!?"
+
+_INCLUDE_VERB_RE = re.compile(
+    r"^(?:include|includes|including|provide|provides|support|supports|offer|offers|contain|contains|have|has|add)\s+",
+    re.IGNORECASE,
+)
+
+
+def _strip_end_punct(text: str) -> str:
+    return text.strip().rstrip(_SENTENCE_END_CHARS).strip()
+
+
+def _ensure_sentence(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if cleaned[-1] not in _SENTENCE_END_CHARS:
+        cleaned += "."
+    return cleaned
+
+
+def _join_natural_list(items: list[str]) -> str:
+    cleaned = [item.strip() for item in items if item.strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    if len(cleaned) == 2:
+        return f"{cleaned[0]} and {cleaned[1]}"
+    return f"{', '.join(cleaned[:-1])}, and {cleaned[-1]}"
+
+
+def _lowercase_first_if_safe(text: str) -> str:
+    """Lowercase the leading word only when it does not look like an acronym."""
+    if len(text) < 2:
+        return text.lower()
+    if text[0].isupper() and text[1].isupper():
+        return text
+    return text[0].lower() + text[1:]
+
+
+def format_scope_summary(confirmed_scope: list[str]) -> str:
+    """
+    Build a readable, properly punctuated natural-language scope summary
+    from deduplicated confirmed requirement statements.
+    """
+    items: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_item in confirmed_scope:
+        cleaned = raw_item.strip()
+        if not cleaned:
+            continue
+        key = _normalize_key(_strip_end_punct(cleaned))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        items.append(cleaned)
+
+    if not items:
+        return "No confirmed scope items were identified yet. Clarify open questions before building."
+
+    if len(items) == 1:
+        return _ensure_sentence(items[0])
+
+    lead = _strip_end_punct(items[0])
+    rest = [_strip_end_punct(item) for item in items[1:]]
+
+    # Naturally fold trailing "Include X", "Include Y" clauses onto the lead statement.
+    included_clauses: list[str] = []
+    other_sentences: list[str] = []
+    for clause in rest:
+        match = _INCLUDE_VERB_RE.match(clause)
+        if match:
+            remainder = clause[match.end():].strip()
+            if remainder:
+                included_clauses.append(_lowercase_first_if_safe(remainder))
+                continue
+        other_sentences.append(_ensure_sentence(clause))
+
+    parts: list[str] = []
+    if included_clauses:
+        parts.append(f"{lead} that includes {_join_natural_list(included_clauses)}.")
+    else:
+        parts.append(_ensure_sentence(lead))
+
+    parts.extend(other_sentences)
+    return " ".join(parts)
+
+
+# Conservative, product-relevant missing decisions applied ONLY when the LLM
+# returned zero missing requirements and zero unresolved decisions.
+# Never added to confirmed_scope or deliverables_checklist.
+_DECISION_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
+        "skip_if_source": re.compile(
+            r"\b(?:audience|recruiters?|employers?|hiring|target users?)\b",
+            re.IGNORECASE,
+        ),
+        "skip_if_covered": re.compile(r"\b(?:audience|recruiter|employer|visitor|reader)\b", re.IGNORECASE),
+        "decision": "Target audience",
+        "why_it_matters": "Shapes tone, hierarchy, and which projects to highlight first.",
+        "suggested_question": "Who is the primary audience for this portfolio (e.g., recruiters, freelance clients, or peers)?",
+        "priority": "high",
+    },
+    {
+        "when_source": re.compile(r"\babout\b", re.IGNORECASE),
+        "require_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
+        "skip_if_source": re.compile(
+            r"\b(?:bio|biography|resume|cv|experience|skills|education|story)\b",
+            re.IGNORECASE,
+        ),
+        "skip_if_covered": re.compile(r"\babout\b|\bbio\b|\bresume\b|\bexperience\b", re.IGNORECASE),
+        "decision": "About page content",
+        "why_it_matters": "Determines page layout, copy length, and media assets needed.",
+        "suggested_question": "What content should appear on the About page (e.g., bio, skills, resume download, or photo)?",
+        "priority": "high",
+    },
+    {
+        "when_source": re.compile(r"\b(?:projects?|gallery)\b", re.IGNORECASE),
+        "require_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
+        "skip_if_source": re.compile(
+            r"\b(?:case stud\w*|metadata|screenshots?|live demo|github|links?|categor\w*|filter\w*|tech stack)\b",
+            re.IGNORECASE,
+        ),
+        "skip_if_covered": re.compile(r"\bproject\w*\b|\bgallery\b|\bmetadata\b|\bcase stud\w*\b", re.IGNORECASE),
+        "decision": "Project details and metadata",
+        "why_it_matters": "Defines the card layout, detail views, and content structure for the gallery.",
+        "suggested_question": "How many projects will be showcased, and what details should each entry include (title, summary, tech stack, images, or links)?",
+        "priority": "high",
+    },
+    {
+        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
+        "skip_if_source": re.compile(
+            r"\b(?:contact|email|form|inquiry|linkedin|social|calendly|phone)\b",
+            re.IGNORECASE,
+        ),
+        "skip_if_covered": re.compile(r"\bcontact\b|\binquir\w*\b|\bemail\b|\bsocial\b", re.IGNORECASE),
+        "decision": "Contact functionality",
+        "why_it_matters": "Clarifies whether visitors need a way to reach out and whether backend/form handling is required.",
+        "suggested_question": "Should the site include a contact option (e.g., contact form, email link, or social links)?",
+        "priority": "medium",
+    },
+    {
+        "when_source": re.compile(r"\bportfolio\b", re.IGNORECASE),
+        "skip_if_source": re.compile(
+            r"\b(?:minimal|dark theme|light theme|brand|colors?|colours?|fonts?|typography|figma|wireframe|reference)\b",
+            re.IGNORECASE,
+        ),
+        "skip_if_covered": re.compile(r"\bdesign\b|\bvisual\b|\bstyle\b|\bbrand\b|\bcolor\b|\breference\b|\bmodern\b", re.IGNORECASE),
+        "decision": "Design direction",
+        "why_it_matters": "Sets visual style, typography, and layout expectations before design begins.",
+        "suggested_question": "Do you have a preferred visual style, color palette, or reference websites for the design?",
+        "priority": "medium",
+    },
+)
+
+
+def derive_missing_decisions(
+    source: str,
+    requirements: list[Requirement],
+    ambiguity_flags: list[AmbiguityFlag],
+    existing_decisions: list[UnresolvedDecision],
+) -> list[UnresolvedDecision]:
+    """
+    Provide deterministic, product-relevant missing decisions ONLY when the model
+    returned no missing requirements and no unresolved decisions at all.
+    Never promotes inferred items into confirmed scope.
+    """
+    has_missing_req = any(r.status == "missing" for r in requirements)
+    if has_missing_req or existing_decisions:
+        return []
+
+    coverage_corpus = " ".join(
+        [
+            *[r.statement for r in requirements if r.status != "confirmed"],
+            *[r.client_question or "" for r in requirements],
+            *[f.term for f in ambiguity_flags],
+            *[f.clarification_needed for f in ambiguity_flags],
+            *[d.decision for d in existing_decisions],
+            *[d.suggested_question for d in existing_decisions],
+        ]
+    )
+
+    derived: list[UnresolvedDecision] = []
+    for rule in _DECISION_RULES:
+        if "require_source" in rule and not rule["require_source"].search(source):
+            continue
+        if not rule["when_source"].search(source):
+            continue
+        if rule["skip_if_source"].search(source):
+            continue
+        if rule["skip_if_covered"].search(coverage_corpus):
+            continue
+        if _is_irrelevant_for_request(
+            f"{rule['decision']} {rule['suggested_question']}", source
+        ):
+            continue
+        derived.append(
+            UnresolvedDecision(
+                decision=rule["decision"],
+                why_it_matters=rule["why_it_matters"],
+                suggested_question=rule["suggested_question"],
+                priority=rule["priority"],
+            )
+        )
+        if len(derived) >= 5:
+            break
+
+    return derived
+
+
 def build_brief(
     llm_output: LLMClassificationOutput,
     requirements: list[Requirement],
@@ -223,16 +435,23 @@ def build_brief(
     )
 
     project_title = llm_output.project_title.strip() or "Project Request Brief"
-    objective = llm_output.objective.strip() or (
-        confirmed_scope[0]
-        if confirmed_scope
-        else "Clarify the requested project scope before implementation."
-    )
-    scope_summary = (
-        " ".join(confirmed_scope)
-        if confirmed_scope
-        else "No confirmed scope items were identified yet. Clarify open questions before building."
-    )
+    scope_summary = format_scope_summary(confirmed_scope)
+
+    raw_objective = llm_output.objective.strip()
+    if raw_objective:
+        objective = _ensure_sentence(raw_objective)
+    elif confirmed_scope:
+        objective = _ensure_sentence(confirmed_scope[0])
+    else:
+        objective = "Clarify the requested project scope before implementation."
+
+    # Avoid verbatim duplication between objective and scope_summary when possible.
+    if (
+        raw_objective
+        and _normalize_key(objective) == _normalize_key(scope_summary)
+        and len(confirmed_scope) == 1
+    ):
+        objective = _ensure_sentence(f"Deliver the requested project: {_lowercase_first_if_safe(_strip_end_punct(confirmed_scope[0]))}")
 
     return BriefDraft(
         project_title=project_title,
@@ -306,7 +525,7 @@ def build_client_questions(
         cleaned_q = question_text.strip()
         if not cleaned_q:
             continue
-        key = _normalize_key(cleaned_q)
+        key = _normalize_key(cleaned_q.rstrip("?.! "))
         if key in seen_questions:
             continue
         seen_questions.add(key)
@@ -574,6 +793,15 @@ def build_analysis_response(
                 suggested_question=raw_dec.suggested_question.strip()
                 or f"Could you clarify: {decision}?",
                 priority=raw_dec.priority,
+            )
+        )
+
+    # When the LLM omits all missing decisions for a terse request, derive up to 5
+    # conservative, product-relevant decisions (never added to confirmed_scope).
+    if not unresolved_decisions and not any(r.status == "missing" for r in requirements):
+        unresolved_decisions.extend(
+            derive_missing_decisions(
+                source, requirements, ambiguity_flags, unresolved_decisions
             )
         )
 

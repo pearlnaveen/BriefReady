@@ -15,8 +15,10 @@ MANDATORY EVIDENCE_ID RULES (every item MUST include "evidence_id"):
 
 REQUIREMENT & DECISION DISTINCTION:
 - Explicitly requested items -> "confirmed" (specific) or "unclear" (vague/underspecified), linked to an E# ID.
-- Genuine missing decisions -> "missing" or "unresolved_decisions" ONLY if materially required to design, build, estimate, or deliver what the client ACTUALLY requested.
+- Genuine missing decisions -> "missing" or "unresolved_decisions" only if materially required to design, build, estimate, or deliver what the client ACTUALLY requested. When a request is brief, actively identify 2-5 high-impact missing decisions directly tied to its requested pages or features (e.g., audience, page content, data/metadata, design direction, or contact method when relevant).
 - Optional nice-to-have recommendations -> DO NOT report them as missing requirements or unresolved decisions.
+- Never promote an inferred or missing decision into "confirmed".
+- Keep missing decisions separate from ambiguity_flags (ambiguity_flags explain vague words that ARE in the text).
 
 STRICT RELEVANCE RULES:
 - Every missing requirement and unresolved decision MUST trace directly to a capability mentioned in or strictly required by the client request.
@@ -38,6 +40,9 @@ Example requirement items:
 {"status": "confirmed", "evidence_id": "E2", "category": "Functional", "statement": "Include an About page.", "explanation": "Explicitly requested.", "client_question": null}
 {"status": "confirmed", "evidence_id": "E3", "category": "Functional", "statement": "Include a Projects gallery.", "explanation": "Explicitly requested.", "client_question": null}
 {"status": "missing", "evidence_id": null, "category": "Design", "statement": "Visual style and brand colors are not specified.", "explanation": "Needed to design the requested modern portfolio.", "client_question": "What visual style or brand colors should the portfolio use?"}
+Example unresolved_decision items:
+{"decision": "Target audience", "why_it_matters": "Determines tone and which projects to emphasize.", "suggested_question": "Who is the primary audience for this portfolio?", "priority": "high"}
+{"decision": "Project details and metadata", "why_it_matters": "Defines the layout and content structure of the gallery.", "suggested_question": "What details should each project entry display (title, summary, images, or links)?", "priority": "high"}
 Example ambiguity_flag item:
 {"evidence_id": "A1", "term": "modern", "why_unclear": "Subjective design descriptor.", "clarification_needed": "Share 2-3 example sites showing the style you want."}
 

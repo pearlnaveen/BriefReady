@@ -166,17 +166,19 @@ def _styles() -> dict[str, ParagraphStyle]:
             fontSize=11.5,
             textColor=_NAVY,
             leading=15,
-            spaceBefore=12,
-            spaceAfter=5,
+            spaceBefore=9,
+            spaceAfter=3,
+            keepWithNext=True,
         ),
         "label": ParagraphStyle(
             "label",
             fontName="Helvetica-Bold",
-            fontSize=8.5,
+            fontSize=8.3,
             textColor=_MUTED,
             leading=11,
             spaceBefore=4,
             spaceAfter=2,
+            keepWithNext=True,
         ),
         "body": ParagraphStyle(
             "body",
@@ -257,9 +259,53 @@ def _section_heading(title: str, styles: dict[str, ParagraphStyle]) -> list:
             thickness=0.8,
             color=_BORDER,
             spaceBefore=0,
-            spaceAfter=6,
+            spaceAfter=5,
         ),
     ]
+
+
+def _append_section_with_table(
+    story: list,
+    title: str,
+    rows: list[list],
+    col_widths: list[float],
+    base_style: list[tuple],
+    row_bg_overrides: dict[int, tuple[int, colors.Color]] | None,
+    styles: dict[str, ParagraphStyle],
+    max_keep_together_rows: int = 6,
+) -> None:
+    """
+    Append a section heading + table while guaranteeing the heading is NEVER
+    orphaned at the bottom of a page without its header and at least its first row.
+    """
+    heading = _section_heading(title, styles)
+    data_count = len(rows) - 1  # Exclude header row.
+
+    def _build_styled_table(tbl_rows: list[list], row_offset: int = 0) -> Table:
+        tbl = Table(tbl_rows, colWidths=col_widths, repeatRows=1, splitByRow=1)
+        cmds = list(base_style)
+        if row_bg_overrides:
+            for orig_row_idx, (col_idx, bg_color) in row_bg_overrides.items():
+                if row_offset == 0 and orig_row_idx < len(tbl_rows):
+                    cmds.append(("BACKGROUND", (col_idx, orig_row_idx), (col_idx, orig_row_idx), bg_color))
+                elif row_offset > 0 and orig_row_idx > row_offset:
+                    shifted = orig_row_idx - row_offset
+                    if 1 <= shifted < len(tbl_rows):
+                        cmds.append(("BACKGROUND", (col_idx, shifted), (col_idx, shifted), bg_color))
+        tbl.setStyle(TableStyle(cmds))
+        return tbl
+
+    if data_count <= max_keep_together_rows:
+        story.append(KeepTogether([*heading, _build_styled_table(rows, row_offset=0)]))
+        return
+
+    # Keep heading + column header + first data row together, then let remaining rows flow.
+    first_chunk = _build_styled_table(rows[:2], row_offset=0)
+    rest_rows = [rows[0], *rows[2:]]
+    rest_chunk = _build_styled_table(rest_rows, row_offset=1)
+    story.append(KeepTogether([*heading, first_chunk]))
+    story.append(Spacer(1, 2))
+    story.append(rest_chunk)
 
 
 def _bullet_table(
@@ -424,7 +470,6 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
     story.append(stats_tbl)
 
     # 3. Original Request Callout
-    story.extend(_section_heading("Original Request (Preserved)", styles))
     orig_tbl = Table(
         [[Paragraph(_safe_text(payload.original_request), styles["quote"])]],
         colWidths=[_CONTENT_WIDTH],
@@ -436,68 +481,82 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                 ("LINEBEFORE", (0, 0), (0, -1), 3, _PRIMARY),
                 ("LEFTPADDING", (0, 0), (-1, -1), 10),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-                ("TOPPADDING", (0, 0), (-1, -1), 8),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 7),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
             ]
         )
     )
-    story.append(orig_tbl)
+    story.append(KeepTogether([*_section_heading("Original Request (Preserved)", styles), orig_tbl]))
 
     # 4. Project Brief
-    story.extend(_section_heading("Project Brief", styles))
-    story.append(Paragraph("OBJECTIVE", styles["label"]))
     story.append(
-        Paragraph(
-            _safe_text(payload.brief.objective or "Not specified."),
-            styles["body"],
+        KeepTogether(
+            [
+                *_section_heading("Project Brief", styles),
+                Paragraph("OBJECTIVE", styles["label"]),
+                Paragraph(
+                    _safe_text(payload.brief.objective or "Not specified."),
+                    styles["body"],
+                ),
+                Spacer(1, 4),
+                Paragraph("SCOPE SUMMARY", styles["label"]),
+                Paragraph(
+                    _safe_text(payload.brief.scope_summary or "Not specified."),
+                    styles["body"],
+                ),
+            ]
         )
     )
-    story.append(Spacer(1, 5))
-    story.append(Paragraph("SCOPE SUMMARY", styles["label"]))
+    story.append(Spacer(1, 4))
     story.append(
-        Paragraph(
-            _safe_text(payload.brief.scope_summary or "Not specified."),
-            styles["body"],
+        KeepTogether(
+            [
+                Paragraph("CONFIRMED SCOPE", styles["label"]),
+                _bullet_table(
+                    payload.brief.confirmed_scope,
+                    styles,
+                    "No confirmed scope items recorded.",
+                    bg=_CONFIRMED_BG,
+                    accent=_CONFIRMED_FG,
+                ),
+            ]
         )
     )
-    story.append(Spacer(1, 6))
-    story.append(Paragraph("CONFIRMED SCOPE", styles["label"]))
+    story.append(Spacer(1, 4))
     story.append(
-        _bullet_table(
-            payload.brief.confirmed_scope,
-            styles,
-            "No confirmed scope items recorded.",
-            bg=_CONFIRMED_BG,
-            accent=_CONFIRMED_FG,
+        KeepTogether(
+            [
+                Paragraph("TO BE CONFIRMED", styles["label"]),
+                _bullet_table(
+                    payload.brief.unresolved_fields,
+                    styles,
+                    "No unresolved fields remaining.",
+                    bg=_UNCLEAR_BG,
+                    accent=_UNCLEAR_FG,
+                ),
+            ]
         )
     )
-    story.append(Spacer(1, 6))
-    story.append(Paragraph("TO BE CONFIRMED", styles["label"]))
+    story.append(Spacer(1, 4))
     story.append(
-        _bullet_table(
-            payload.brief.unresolved_fields,
-            styles,
-            "No unresolved fields remaining.",
-            bg=_UNCLEAR_BG,
-            accent=_UNCLEAR_FG,
-        )
-    )
-    story.append(Spacer(1, 6))
-    story.append(Paragraph("ASSUMPTIONS", styles["label"]))
-    story.append(
-        _bullet_table(
-            payload.brief.assumptions,
-            styles,
-            "No assumptions recorded.",
-            bg=_SURFACE,
-            accent=_MUTED,
+        KeepTogether(
+            [
+                Paragraph("ASSUMPTIONS", styles["label"]),
+                _bullet_table(
+                    payload.brief.assumptions,
+                    styles,
+                    "No assumptions recorded.",
+                    bg=_SURFACE,
+                    accent=_MUTED,
+                ),
+            ]
         )
     )
 
-    # 5. Requirements Review
-    story.extend(_section_heading("Requirement Review & Evidence", styles))
+    # 5. Requirements Review (keep heading glued to first card)
+    req_heading = _section_heading("Requirement Review & Evidence", styles)
     if payload.requirements:
-        for req in payload.requirements:
+        for req_idx, req in enumerate(payload.requirements):
             bg, fg = _status_colors(req.status)
             badge_para = Paragraph(
                 f'<font color="{_hex(fg)}">{req.status.upper()}</font>',
@@ -557,21 +616,34 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, 0), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, 0), 3),
+                ("TOPPADDING", (0, 0), (-1, 0), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
                 ("TOPPADDING", (0, 1), (-1, -1), 2),
-                ("BOTTOMPADDING", (0, -1), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, -1), (-1, -1), 5),
             ]
             for row_idx in range(1, len(card_rows)):
                 style_cmds.append(("SPAN", (0, row_idx), (1, row_idx)))
             card.setStyle(TableStyle(style_cmds))
-            story.append(KeepTogether([card, Spacer(1, 5)]))
+            if req_idx == 0:
+                story.append(KeepTogether([*req_heading, card, Spacer(1, 4)]))
+            else:
+                story.append(KeepTogether([card, Spacer(1, 4)]))
     else:
-        story.append(Paragraph("No requirements recorded.", styles["small"]))
+        story.append(KeepTogether([*req_heading, Paragraph("No requirements recorded.", styles["small"])]))
+
+    _table_base_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), _PRIMARY_SOFT),
+        ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]
 
     # 6. Ambiguity Flags
     if payload.ambiguity_flags:
-        story.extend(_section_heading("Vague Wording & Ambiguity Flags", styles))
         rows = [
             [
                 Paragraph("Term", styles["th"]),
@@ -592,30 +664,18 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                     ),
                 ]
             )
-        amb_tbl = Table(
+        _append_section_with_table(
+            story,
+            "Vague Wording & Ambiguity Flags",
             rows,
-            colWidths=[28 * mm, 48 * mm, _CONTENT_WIDTH - 76 * mm],
-            repeatRows=1,
+            [28 * mm, 48 * mm, _CONTENT_WIDTH - 76 * mm],
+            _table_base_style,
+            None,
+            styles,
         )
-        amb_tbl.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), _PRIMARY_SOFT),
-                    ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
-                    ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ]
-            )
-        )
-        story.append(amb_tbl)
 
     # 7. Unresolved Decisions
     if payload.unresolved_decisions:
-        story.extend(_section_heading("Unresolved Decisions", styles))
         rows = [
             [
                 Paragraph("Priority", styles["th"]),
@@ -623,8 +683,10 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                 Paragraph("Impact & Suggested Question", styles["th"]),
             ]
         ]
-        for dec in payload.unresolved_decisions:
+        dec_overrides: dict[int, tuple[int, colors.Color]] = {}
+        for idx, dec in enumerate(payload.unresolved_decisions, start=1):
             bg, fg = _status_colors(dec.priority)
+            dec_overrides[idx] = (0, bg)
             rows.append(
                 [
                     Paragraph(
@@ -640,29 +702,17 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                     ),
                 ]
             )
-        dec_tbl = Table(
+        _append_section_with_table(
+            story,
+            "Unresolved Decisions",
             rows,
-            colWidths=[20 * mm, 48 * mm, _CONTENT_WIDTH - 68 * mm],
-            repeatRows=1,
+            [20 * mm, 48 * mm, _CONTENT_WIDTH - 68 * mm],
+            _table_base_style,
+            dec_overrides,
+            styles,
         )
-        dec_style = [
-            ("BACKGROUND", (0, 0), (-1, 0), _PRIMARY_SOFT),
-            ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
-            ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ]
-        for idx, dec in enumerate(payload.unresolved_decisions, start=1):
-            bg, _ = _status_colors(dec.priority)
-            dec_style.append(("BACKGROUND", (0, idx), (0, idx), bg))
-        dec_tbl.setStyle(TableStyle(dec_style))
-        story.append(dec_tbl)
 
-    # 8. Deliverables Checklist
-    story.extend(_section_heading("Deliverables Checklist", styles))
+    # 8. Deliverables Checklist (heading guaranteed to stay with header + first entry)
     if payload.deliverables_checklist:
         rows = [
             [
@@ -671,16 +721,7 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                 Paragraph("Deliverable & Detail", styles["th"]),
             ]
         ]
-        chk_style = [
-            ("BACKGROUND", (0, 0), (-1, 0), _PRIMARY_SOFT),
-            ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
-            ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ]
+        chk_overrides: dict[int, tuple[int, colors.Color]] = {}
         for idx, item in enumerate(payload.deliverables_checklist, start=1):
             is_done = item.id in completed_set
             mark = "[x]" if is_done else "[ ]"
@@ -688,6 +729,7 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
             st_bg, st_fg = _status_colors(item.status)
             status_text = "READY" if item.status == "ready" else "TO CONFIRM"
             ref = f" · {_safe_text(item.source_requirement_id)}" if item.source_requirement_id else ""
+            chk_overrides[idx] = (1, st_bg)
             rows.append(
                 [
                     Paragraph(
@@ -705,20 +747,26 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                     ),
                 ]
             )
-            chk_style.append(("BACKGROUND", (1, idx), (1, idx), st_bg))
-
-        chk_tbl = Table(
+        _append_section_with_table(
+            story,
+            "Deliverables Checklist",
             rows,
-            colWidths=[15 * mm, 38 * mm, _CONTENT_WIDTH - 53 * mm],
-            repeatRows=1,
+            [15 * mm, 38 * mm, _CONTENT_WIDTH - 53 * mm],
+            _table_base_style,
+            chk_overrides,
+            styles,
         )
-        chk_tbl.setStyle(TableStyle(chk_style))
-        story.append(chk_tbl)
     else:
-        story.append(Paragraph("No checklist items generated.", styles["small"]))
+        story.append(
+            KeepTogether(
+                [
+                    *_section_heading("Deliverables Checklist", styles),
+                    Paragraph("No checklist items generated.", styles["small"]),
+                ]
+            )
+        )
 
     # 9. Client Clarification Questions
-    story.extend(_section_heading("Client Clarification Questions", styles))
     if payload.client_questions:
         rows = [
             [
@@ -727,18 +775,10 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                 Paragraph("Question & Reason", styles["th"]),
             ]
         ]
-        q_style = [
-            ("BACKGROUND", (0, 0), (-1, 0), _PRIMARY_SOFT),
-            ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
-            ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ]
+        q_overrides: dict[int, tuple[int, colors.Color]] = {}
         for idx, q in enumerate(payload.client_questions, start=1):
             bg, fg = _status_colors(q.priority)
+            q_overrides[idx] = (0, bg)
             rows.append(
                 [
                     Paragraph(
@@ -753,17 +793,24 @@ def generate_brief_pdf(payload: ExportPdfRequest) -> bytes:
                     ),
                 ]
             )
-            q_style.append(("BACKGROUND", (0, idx), (0, idx), bg))
-
-        q_tbl = Table(
+        _append_section_with_table(
+            story,
+            "Client Clarification Questions",
             rows,
-            colWidths=[20 * mm, 16 * mm, _CONTENT_WIDTH - 36 * mm],
-            repeatRows=1,
+            [20 * mm, 16 * mm, _CONTENT_WIDTH - 36 * mm],
+            _table_base_style,
+            q_overrides,
+            styles,
         )
-        q_tbl.setStyle(TableStyle(q_style))
-        story.append(q_tbl)
     else:
-        story.append(Paragraph("No clarification questions generated.", styles["small"]))
+        story.append(
+            KeepTogether(
+                [
+                    *_section_heading("Client Clarification Questions", styles),
+                    Paragraph("No clarification questions generated.", styles["small"]),
+                ]
+            )
+        )
 
     # 10. Disclaimer box
     story.append(Spacer(1, 10))
