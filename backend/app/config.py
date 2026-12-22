@@ -1,16 +1,32 @@
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     llm_provider: str = "ollama"
+
+    # Local Ollama settings
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3:1.7b"
     ollama_timeout: float = 120.0
     ollama_num_ctx: int = 4096
 
+    # Hosted Groq settings (OpenAI-compatible API)
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_timeout: float = 60.0
+    groq_max_completion_tokens: int = 4096
+    groq_reasoning_effort: str = "low"
+
     frontend_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_request_chars: int = 12000
+
+    @field_validator("llm_provider")
+    @classmethod
+    def normalize_provider(cls, value: str) -> str:
+        return value.strip().lower()
 
     model_config = SettingsConfigDict(
         env_file=".env",

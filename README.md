@@ -2,11 +2,13 @@
 
 **BriefReady** is an evidence-backed project brief review application that transforms informal, unstructured client project requests into clear, structured, and verifiable project briefs.
 
-Instead of trusting an LLM to invent or paraphrase source quotes, BriefReady uses a **hybrid architecture**: **Python deterministically extracts, verifies, and constructs**, while a local **Qwen3:1.7B** model (via **Ollama**) interprets and classifies only registered evidence IDs.
+Instead of trusting an LLM to invent or paraphrase source quotes, BriefReady uses a **hybrid architecture**: **Python deterministically extracts, verifies, and constructs**, while a pluggable LLM provider (**Groq `openai/gpt-oss-20b`** for hosted inference or local **Ollama `qwen3:1.7b`** for development) interprets and classifies only registered evidence IDs.
 
 ---
 
 ## Features
+
+- **Pluggable AI Providers (No Silent Fallback)**: Switch explicitly between hosted **Groq** (`LLM_PROVIDER=groq`, `openai/gpt-oss-20b` via OpenAI-compatible API) and local **Ollama** (`LLM_PROVIDER=ollama`, `qwen3:1.7b`). Production never silently falls back to Ollama if Groq fails or lacks a key.
 
 - **Deterministic Evidence Extraction**: Splits client requests into exact clause-level spans (`E1`, `E2`, ...) and candidate vague terms (`A1`, `A2`, ...) while preserving exact wording and character offsets (`source[start:end] == text`).
 - **Evidence-Grounded Requirement Review**: Classifies requirements into **Confirmed**, **Unclear**, and **Missing** across standard categories (`Functional`, `Non-Functional`, `Design`, `Integration`, `Timeline`, `Scope`, `Delivery`, `Security`, `Performance`). Filter by status and inspect verbatim source quotes.
@@ -25,15 +27,17 @@ Instead of trusting an LLM to invent or paraphrase source quotes, BriefReady use
 ```mermaid
 flowchart LR
     A["Client Request Text"] --> B["Python Evidence Extractor (E#, A#)"]
-    B --> C["Per-Request Constrained JSON Schema"]
-    C --> D["Ollama (Qwen3:1.7B)"]
+    B --> C["Per-Request Strict JSON Schema"]
+    C --> D["LLM Provider (Groq or Ollama)"]
     D --> E["Pydantic & Strict ID Validation"]
     E --> F["Brief, Checklist & Questions Builder"]
     F --> G["React UI / Markdown / PDF Export"]
 ```
 
 - **Backend**: FastAPI, Pydantic v2, `pydantic-settings`, `httpx`, ReportLab, Pytest
-- **LLM Runtime**: Local [Ollama](https://ollama.com/) running `qwen3:1.7b` (with `"think": false` and `temperature: 0`)
+- **LLM Providers**:
+  - **Hosted (Groq)**: OpenAI-compatible API (`https://api.groq.com/openai/v1`) running `openai/gpt-oss-20b` (strict `json_schema` mode with `json_object` fallback + strict local validation)
+  - **Local (Ollama)**: Local [Ollama](https://ollama.com/) running `qwen3:1.7b` (with `"think": false`, `num_ctx: 4096`, and `temperature: 0`)
 - **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, `lucide-react`
 
 ---
@@ -127,18 +131,36 @@ Open http://localhost:5173 in your browser. The header badge should display **AP
 ### Backend (`backend/.env`)
 
 ```env
+# Choose "groq" (hosted) or "ollama" (local dev)
 LLM_PROVIDER=ollama
+
+# Local Ollama settings
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=qwen3:1.7b
 OLLAMA_TIMEOUT=120
 OLLAMA_NUM_CTX=4096
-FRONTEND_ORIGINS=http://localhost:5173
+
+# Hosted Groq settings (OpenAI-compatible API — never commit real keys)
+GROQ_API_KEY=your_groq_api_key_here
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+GROQ_MODEL=openai/gpt-oss-20b
+GROQ_TIMEOUT=60
+GROQ_MAX_COMPLETION_TOKENS=4096
+GROQ_REASONING_EFFORT=low
+
+FRONTEND_ORIGINS=http://localhost:5173,http://localhost:5174
 MAX_REQUEST_CHARS=12000
 ```
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LLM_PROVIDER` | `ollama` | Active LLM provider |
+| `LLM_PROVIDER` | `ollama` | Active LLM provider (`groq` or `ollama`; no silent fallback) |
+| `GROQ_API_KEY` | *(empty)* | Required when `LLM_PROVIDER=groq` (never expose in frontend or Git) |
+| `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Groq OpenAI-compatible API base URL |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Groq model identifier |
+| `GROQ_TIMEOUT` | `60` | Per-attempt HTTP timeout (seconds) for Groq requests |
+| `GROQ_MAX_COMPLETION_TOKENS` | `4096` | Max completion tokens (including reasoning tokens) for Groq |
+| `GROQ_REASONING_EFFORT` | `low` | Reasoning effort for `gpt-oss` models (`low`, `medium`, `high`) |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Local or remote Ollama server URL |
 | `OLLAMA_MODEL` | `qwen3:1.7b` | Ollama model tag used for classification |
 | `OLLAMA_TIMEOUT` | `120` | Per-attempt HTTP timeout (seconds) for Ollama (`2 × 120s = 240s`, fitting inside Cloud Run's `300s` limit) |
@@ -232,9 +254,10 @@ Test suites:
 - `tests/test_hybrid_pipeline.py` — Hybrid ID-to-quote binding and strict failure handling
 - `tests/test_phase2_pipeline.py` — End-to-end mocked pipeline scenarios (including prompt injection, timeouts, malformed JSON, traceability, priority ordering, `num_ctx`)
 - `tests/test_api_contract.py` — `/health`, CORS loopback aliasing, `422`/`502`/`503`/`200` contracts
+- `tests/test_groq_provider.py` — Mocked Groq provider tests (missing key, strict `json_schema`, `json_object` fallback, timeout, 429, auth secrecy, malformed JSON, retry-once, integrity check)
 - `tests/test_pdf_export.py` — PDF generation, filename sanitization, XML/Unicode safety, `/api/export/pdf`
 
-**Latest verified baseline:** `89 passed`, `python -m compileall app` passed, `10 / 10` live Ollama evals passed.
+**Previous Ollama verified baseline:** `89 passed`, `python -m compileall app` passed, `10 / 10` live Ollama evals passed. Re-run `python -m pytest -v` and `python -m evals.run_live_eval` after switching `LLM_PROVIDER=groq`.
 
 ### Optional Live Ollama Evaluation
 
@@ -315,7 +338,8 @@ briefready_round2/
 │   │   ├── evidence.py            # Deterministic clause & ambiguity span extractor (E#, A#)
 │   │   ├── evidence_extractor.py  # Legacy sentence-level extractor (covered by unit tests)
 │   │   ├── schemas.py             # Public API, LLM intermediate & PDF export schemas
-│   │   ├── prompts.py             # Compact, injection-hardened prompts for Qwen3:1.7B
+│   │   ├── prompts.py             # Compact, injection-hardened prompts
+│   │   ├── providers.py           # Provider-independent interface (Groq + Ollama)
 │   │   ├── analyzer.py            # Hybrid analysis pipeline, relevance guard & builders
 │   │   └── pdf_export.py          # ReportLab PDF generator
 │   ├── evals/

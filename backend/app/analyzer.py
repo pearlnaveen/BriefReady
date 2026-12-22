@@ -14,6 +14,12 @@ from .evidence import (
     verify_evidence_span,
 )
 from .prompts import SYSTEM_INSTRUCTIONS, build_classification_prompt
+from .providers import (
+    LLMProvider,
+    ProviderFailure,
+    ProviderNotConfigured,
+    create_provider,
+)
 from .schemas import (
     ALLOWED_CATEGORIES,
     AmbiguityFlag,
@@ -743,20 +749,17 @@ def call_ollama(
     return data
 
 
-def analyze_with_ollama(source: str) -> AnalysisResponse:
+def _run_hybrid_pipeline(source: str, provider: LLMProvider) -> AnalysisResponse:
     """
-    Hybrid evidence-grounded analysis pipeline:
+    Provider-independent hybrid evidence-grounded analysis pipeline:
     1. Validate request text and length.
     2. Python extracts exact verbatim evidence spans and ambiguity candidates.
-    3. Qwen3 classifies registered evidence IDs, flags ambiguity, and spots missing decisions.
-    4. Python validates schema, strictly resolves IDs, builds brief/checklist/questions,
+    3. Configured provider classifies registered evidence IDs, flags ambiguity,
+       and spots missing decisions.
+    4. Python validates schema, strictly resolves IDs, filters irrelevant generic
+       decisions, builds brief/checklist/questions, retries once on validation error,
        and runs final independent integrity validation.
     """
-    if settings.llm_provider.lower() != "ollama":
-        raise AnalyzerNotConfigured(
-            f"Unsupported LLM provider: {settings.llm_provider}"
-        )
-
     if not source or not source.strip():
         raise AnalyzerFailure("Project request cannot be empty.")
 
@@ -776,16 +779,17 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
 
     for attempt in range(1, max_attempts + 1):
         logger.info(
-            "Starting hybrid analysis attempt %s/%s using model %s (%s evidence spans, %s ambiguity candidates)",
+            "Starting hybrid analysis attempt %s/%s using provider=%s model=%s (%s evidence spans, %s ambiguity candidates)",
             attempt,
             max_attempts,
-            settings.ollama_model,
+            provider.name,
+            provider.model,
             len(evidence_spans),
             len(ambiguity_candidates),
         )
 
         try:
-            raw_data = call_ollama(
+            raw_data = provider.generate_classification(
                 source, evidence_spans, ambiguity_candidates, feedback
             )
             logger.debug(
@@ -824,7 +828,9 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
                 )
 
             logger.info(
-                "Hybrid analysis completed cleanly on attempt %s.", attempt
+                "Hybrid analysis completed cleanly on attempt %s using provider=%s.",
+                attempt,
+                provider.name,
             )
             return validated
 
@@ -845,7 +851,13 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
                 f"Use ONLY these valid evidence IDs: {valid_ids}"
             )
 
-        except AnalyzerFailure:
+        except ProviderNotConfigured as exc:
+            raise AnalyzerNotConfigured(str(exc)) from exc
+
+        except ProviderFailure as exc:
+            raise AnalyzerFailure(str(exc)) from exc
+
+        except (AnalyzerNotConfigured, AnalyzerFailure):
             raise
 
         except Exception as exc:
@@ -857,13 +869,35 @@ def analyze_with_ollama(source: str) -> AnalysisResponse:
     raise AnalyzerFailure("Analysis failed after all retry attempts.")
 
 
+def analyze_with_ollama(source: str) -> AnalysisResponse:
+    """Run the hybrid pipeline using the local Ollama provider."""
+    provider_name = settings.llm_provider.strip().lower()
+    if provider_name != "ollama":
+        raise AnalyzerNotConfigured(
+            f"Unsupported LLM provider for analyze_with_ollama: {settings.llm_provider.strip()}"
+        )
+    try:
+        provider = create_provider("ollama", ollama_call_fn=call_ollama)
+    except ProviderNotConfigured as exc:
+        raise AnalyzerNotConfigured(str(exc)) from exc
+    return _run_hybrid_pipeline(source, provider)
+
+
+def analyze_with_groq(source: str) -> AnalysisResponse:
+    """Run the hybrid pipeline using the hosted Groq provider (no fallback)."""
+    try:
+        provider = create_provider("groq")
+    except ProviderNotConfigured as exc:
+        raise AnalyzerNotConfigured(str(exc)) from exc
+    return _run_hybrid_pipeline(source, provider)
+
+
 def analyze_request(source: str) -> AnalysisResponse:
-    """Provider-independent entry point for the API."""
-    provider = settings.llm_provider.lower()
-
-    if provider == "ollama":
-        return analyze_with_ollama(source)
-
-    raise AnalyzerNotConfigured(
-        f"LLM provider '{provider}' is not supported."
-    )
+    """Provider-independent entry point for the API (no silent fallback)."""
+    try:
+        provider = create_provider(
+            settings.llm_provider, ollama_call_fn=call_ollama
+        )
+    except ProviderNotConfigured as exc:
+        raise AnalyzerNotConfigured(str(exc)) from exc
+    return _run_hybrid_pipeline(source, provider)

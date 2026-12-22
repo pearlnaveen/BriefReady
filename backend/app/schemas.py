@@ -290,8 +290,12 @@ def build_ollama_response_schema(
     else:
         ambiguity_items_schema = {
             "type": "array",
-            "maxItems": 0,
-            "items": {"type": "object"},
+            "items": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
         }
 
     return {
@@ -368,3 +372,11 @@ def build_ollama_response_schema(
             "assumptions",
         ],
     }
+
+
+def build_llm_response_schema(
+    evidence_ids: list[str],
+    ambiguity_ids: list[str],
+) -> dict[str, Any]:
+    """Provider-independent alias for the per-request strict JSON schema."""
+    return build_ollama_response_schema(evidence_ids, ambiguity_ids)

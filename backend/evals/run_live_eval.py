@@ -17,30 +17,37 @@ from pathlib import Path
 
 from app.analyzer import (
     AnalyzerFailure,
+    AnalyzerNotConfigured,
     _build_evidence_map,
     analyze_request,
     validate_analysis_response,
 )
+from app.config import settings
 from app.evidence import extract_ambiguity_candidates, extract_evidence_spans
 
 
 DATASET_PATH = Path(__file__).parent / "eval_dataset.json"
 
 
-def _enable_debug_logging() -> logging.Handler:
-    logger = logging.getLogger("briefready.analyzer")
-    logger.setLevel(logging.DEBUG)
-    handler = logging.StreamHandler()
-    handler.setLevel(logging.DEBUG)
-    handler.setFormatter(logging.Formatter("[DEBUG] %(message)s"))
-    logger.addHandler(handler)
-    return handler
+def _enable_debug_logging() -> list[tuple[logging.Logger, logging.Handler]]:
+    attached: list[tuple[logging.Logger, logging.Handler]] = []
+    for name in ("briefready.analyzer", "briefready.providers"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.DEBUG)
+        handler = logging.StreamHandler()
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter(f"[DEBUG:{name}] %(message)s"))
+        logger.addHandler(handler)
+        attached.append((logger, handler))
+    return attached
 
 
-def _disable_debug_logging(handler: logging.Handler) -> None:
-    logger = logging.getLogger("briefready.analyzer")
-    logger.removeHandler(handler)
-    logger.setLevel(logging.INFO)
+def _disable_debug_logging(
+    attached: list[tuple[logging.Logger, logging.Handler]],
+) -> None:
+    for logger, handler in attached:
+        logger.removeHandler(handler)
+        logger.setLevel(logging.INFO)
 
 
 def main() -> int:
@@ -51,6 +58,12 @@ def main() -> int:
         help="Emit raw prompt, JSON schema, model output, and evidence_id diagnostics for the first case.",
     )
     args = parser.parse_args()
+
+    provider_name = settings.llm_provider.strip().lower()
+    active_model = (
+        settings.groq_model if provider_name == "groq" else settings.ollama_model
+    )
+    print(f"Live evaluation | provider={provider_name} | model={active_model}\n")
 
     cases = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
     passed = 0
@@ -65,7 +78,7 @@ def main() -> int:
         ambs = extract_ambiguity_candidates(text)
         evidence_map = _build_evidence_map(spans, ambs)
 
-        debug_handler: logging.Handler | None = None
+        debug_handler: list[tuple[logging.Logger, logging.Handler]] | None = None
         if args.debug and idx == 0:
             print(f"\n=== DEBUG TRACE FOR {case_id} ({domain}) ===")
             debug_handler = _enable_debug_logging()
@@ -90,7 +103,7 @@ def main() -> int:
                 f"chk={len(result.deliverables_checklist)} | "
                 f"qs={len(result.client_questions)}"
             )
-        except AnalyzerFailure as exc:
+        except (AnalyzerFailure, AnalyzerNotConfigured) as exc:
             failed += 1
             print(f"[FAIL] {case_id} ({domain}): {exc}")
         finally:
