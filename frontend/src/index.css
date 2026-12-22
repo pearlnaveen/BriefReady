@@ -66,7 +66,7 @@ code {
   letter-spacing: -0.8px;
 }
 
-.brand > span:last-child {
+.brand>span:last-child {
   font-weight: 500;
   color: #5b7352;
   margin-left: -9px;
@@ -153,8 +153,15 @@ code {
 }
 
 @keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
 }
 
 .wrap {
@@ -196,7 +203,7 @@ small {
   font-style: normal;
 }
 
-.hero > div:first-child > p {
+.hero>div:first-child>p {
   max-width: 640px;
   color: #536157;
   font-size: 15px;
@@ -277,9 +284,19 @@ small {
   margin-top: 13px;
 }
 
-.w90 { width: 90%; }
-.w70 { width: 70%; margin-top: 8px; }
-.w48 { width: 48%; margin-top: 8px; }
+.w90 {
+  width: 90%;
+}
+
+.w70 {
+  width: 70%;
+  margin-top: 8px;
+}
+
+.w48 {
+  width: 48%;
+  margin-top: 8px;
+}
 
 .mock-pills {
   display: flex;
@@ -519,7 +536,7 @@ textarea:focus {
   margin-bottom: 16px;
 }
 
-.how-row > b {
+.how-row>b {
   width: 28px;
   height: 28px;
   border-radius: 8px;
@@ -624,14 +641,14 @@ textarea:focus {
   margin-bottom: 14px;
 }
 
-.summary > div:first-child {
+.summary>div:first-child {
   display: flex;
   gap: 10px;
   align-items: flex-start;
   min-width: 0;
 }
 
-.summary > div:first-child > svg {
+.summary>div:first-child>svg {
   color: #3b6e44;
   flex-shrink: 0;
   margin-top: 2px;
@@ -837,7 +854,7 @@ textarea:focus {
   color: #1c2c22;
 }
 
-.req-card > p {
+.req-card>p {
   font-size: 13px;
   color: #556459;
   line-height: 1.55;
@@ -1094,7 +1111,7 @@ textarea:focus {
   opacity: 0.72;
 }
 
-.check-row > input[type='checkbox'] {
+.check-row>input[type='checkbox'] {
   width: 18px;
   height: 18px;
   accent-color: #2f5d3a;
@@ -1272,7 +1289,7 @@ textarea:focus {
   margin-bottom: 8px;
 }
 
-.question-head > div {
+.question-head>div {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1330,7 +1347,7 @@ textarea:focus {
   padding: 14px 4px;
 }
 
-.result-footer > span {
+.result-footer>span {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1672,7 +1689,7 @@ footer {
   color: #eff6ef;
 }
 
-:root[data-theme='dark'] .brand > span:last-child {
+:root[data-theme='dark'] .brand>span:last-child {
   color: #93b896;
 }
 
@@ -1717,18 +1734,18 @@ footer {
   color: #8ec793;
 }
 
-:root[data-theme='dark'] .hero > div:first-child > p,
+:root[data-theme='dark'] .hero>div:first-child>p,
 :root[data-theme='dark'] .muted,
 :root[data-theme='dark'] .result-title p,
 :root[data-theme='dark'] .sub,
 :root[data-theme='dark'] .summary p,
-:root[data-theme='dark'] .req-card > p,
+:root[data-theme='dark'] .req-card>p,
 :root[data-theme='dark'] .side-item p,
 :root[data-theme='dark'] .question-row p,
 :root[data-theme='dark'] .how-row p,
 :root[data-theme='dark'] .how-foot,
 :root[data-theme='dark'] .editor-head p,
-:root[data-theme='dark'] .result-footer > span,
+:root[data-theme='dark'] .result-footer>span,
 :root[data-theme='dark'] .proof {
   color: #9db0a1;
 }
@@ -1749,7 +1766,7 @@ footer {
   border-color: #263b2d;
 }
 
-:root[data-theme='dark'] .how-row > b {
+:root[data-theme='dark'] .how-row>b {
   background: #1c3022;
   color: #93c997;
 }
